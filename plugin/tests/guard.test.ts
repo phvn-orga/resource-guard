@@ -52,7 +52,8 @@ const machine = (on: any, world: World = {}) => {
   on('session.info', () => ({ value: { platform: w.platform, state: { status: w.status } } }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1 }, rateLimits: [], ...(w.isWarm === undefined ? {} : { promptCache: { isWarm: w.isWarm, ttl: '1h' } }) } }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: String(ME) } }))
-  on('fs.read', (_: any, e: any) => ({ value: e.path === '/proc/meminfo' ? meminfo() : 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0' }))
+  // The engine completes the path with a drive where the tests run on Windows.
+  on('fs.read', (_: any, e: any) => ({ value: e.path.endsWith('meminfo') ? meminfo() : 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0' }))
   on('process.run', async (_: any, e: any) => {
     seen.ran.push(e.argv)
     if (w.delay) await clock.sleep(w.delay)

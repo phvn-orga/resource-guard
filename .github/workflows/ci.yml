@@ -21,3 +21,4 @@ jobs:
       - run: npx -y @anthropic-ai/claude-code plugin test plugin
       # The tests simulate the machine: this one starts real programs and lists them.
       - run: node plugin/tests/real-programs.mjs
+        if: ${{ !cancelled() }}
