@@ -99,7 +99,8 @@ export function turnRuns(isRunning: boolean) {
 
 type Shared<T> = { at: number; value: T | null; takenUntil: number }
 
-const TAKEN_MS = 15_000
+// PowerShell takes half a second to answer, and over ten when it starts for the first time.
+const TAKEN_MS = 30_000
 const WAIT_MS = 4_000
 
 /**
