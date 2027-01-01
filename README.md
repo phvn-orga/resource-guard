@@ -97,7 +97,7 @@ For other mods. Types are in `plugin/types/index.d.ts`. Sizes are in MiB.
 ## Known limits
 
 - An agent that waits for a command reads no alert until it ends. Only the call before the launch prevents that case.
-- On Windows, the system tells how many programs wait for a core at one moment, not for how long they have. The measure is rougher than on Linux, above all with few cores.
+- On Windows, the system does not tell how long programs wait for a core: the mod measures it with a computation of a third of a second at each reading. It is a little less precise than on Linux.
 - On Windows, a build that starts many short programs shows fewer cores than it uses: the time of a program that has ended is lost.
 - On Windows, the variables of a program are read from its memory, since the system has no command for it. Where a security tool prevents that, the tool and the alert do without the list of programs.
 - On Linux, `systemd-oomd` ignores the order given to the kernel: it chooses by control group. What protects the desktop from it belongs to the machine's setup.

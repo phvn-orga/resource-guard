@@ -55,7 +55,7 @@ export const cpuCountersFrom = (stat: string, pressure: string | null, at: numbe
   const cores = stat.match(/^cpu\d+/gm)?.length
   if (times === undefined || cores === undefined) return null
   const total = times.reduce((a, b) => a + b, 0)
-  const field = (name: string) => Number(new RegExp(`^${name} (\\d+)`, 'm').exec(stat)?.[1] ?? 0)
+  const field = (name: string) => Number(new RegExp(`^${name} ([\\d.]+)`, 'm').exec(stat)?.[1] ?? 0)
   const waited = pressure === null ? null : /^some .*total=(\d+)/m.exec(pressure)
   return {
     at,

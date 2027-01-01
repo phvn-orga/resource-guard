@@ -10,26 +10,30 @@ $cores = [Environment]::ProcessorCount
 # The time every core has had, from a start that does not matter: only differences are used.
 function Get-CoresTime { [long]([DateTime]::UtcNow.Ticks / 1e4) * $cores }
 
-try {
-  # How many threads wait for a core. First, before the readings below add their own.
-  $queue = (Get-CimInstance Win32_PerfRawData_PerfOS_System).ProcessorQueueLength
+function Get-Machine {
+  # How many programs wait for a core. Windows does not say: its queue length counts
+  # those this script wakes up. So a short computation that never rests sees how much
+  # of the time it gets. With N others on C cores, all in turn, it gets C / (N + 1).
+  $me = [Diagnostics.Process]::GetCurrentProcess()
+  $had = $me.TotalProcessorTime.TotalMilliseconds
+  $passed = [Diagnostics.Stopwatch]::StartNew()
+  while ($passed.ElapsedMilliseconds -lt 300) { }
+  $me.Refresh()
+  $got = [math]::Min(1.0, [math]::Max(0.01, ($me.TotalProcessorTime.TotalMilliseconds - $had) / $passed.Elapsed.TotalMilliseconds))
+  "procs_waiting $([math]::Round([math]::Max(0.0, $cores / $got - 1 - $cores), 1))"
   # The process that stands for the cores at rest.
   $idle = [long]((Get-CimInstance Win32_Process -Filter 'ProcessId=0').KernelModeTime / 1e4)
-  "procs_waiting $queue"
   "cpu $((Get-CoresTime) - $idle) 0 0 $idle"
   for ($i = 0; $i -lt $cores; $i++) { "cpu$i" }
-} catch {
-  # Performance counters are disabled or broken on some machines: the memory is still worth telling.
-}
 
-$os = Get-CimInstance Win32_OperatingSystem
-"MemTotal: $($os.TotalVisibleMemorySize) kB"
-"MemAvailable: $($os.FreePhysicalMemory) kB"
-"SwapTotal: $($os.SizeStoredInPagingFiles) kB"
-"SwapFree: $($os.FreeSpaceInPagingFiles) kB"
-# What programs can still reserve: past it, Windows refuses memory even when some is free.
-"CommitFree: $($os.FreeVirtualMemory) kB"
-if (-not $Programs) { exit 0 }
+  $os = Get-CimInstance Win32_OperatingSystem
+  "MemTotal: $($os.TotalVisibleMemorySize) kB"
+  "MemAvailable: $($os.FreePhysicalMemory) kB"
+  "SwapTotal: $($os.SizeStoredInPagingFiles) kB"
+  "SwapFree: $($os.FreeSpaceInPagingFiles) kB"
+  # What programs can still reserve: past it, Windows refuses memory even when some is free.
+  "CommitFree: $($os.FreeVirtualMemory) kB"
+}
 
 # `s <time of every core> <cores> 0`, then `c <pid> <parent> <start> <time>`. The 0
 # says that the time of a process that has ended is not added to its parent's.
@@ -41,8 +45,6 @@ function Get-Sample {
     "c $($p.ProcessId) $($p.ParentProcessId) $start $([long](($p.KernelModeTime + $p.UserModeTime) / 1e4))"
   }
 }
-Get-Sample
-$sampled = [Diagnostics.Stopwatch]::StartNew()
 
 # Windows has no command that gives the environment of a running program: it is
 # read where the system keeps it, in the program's own memory. The three
@@ -108,22 +110,32 @@ public static class ProgramEnvironment
 }
 '@
 
-$now = Get-Date
-$isAnyRead = $false
-$lines = foreach ($p in Get-CimInstance Win32_Process) {
-  $id = $p.ProcessId
-  $variables = [ProgramEnvironment]::SessionVariables($id)
-  if ($null -ne $variables -and $id -ne $PID) { $isAnyRead = $true }
-  # A value with a line break would add lines of its own.
-  foreach ($variable in $variables) { if ($variable -match '^\w+=[\w-]*\z') { "$id/environ:$variable" } }
-  # Bytes, whatever its name says.
-  "m $id $([math]::Floor($p.PrivatePageCount / 1KB)) 0 0"
-  $age = if ($p.CreationDate) { [math]::Max(0, [math]::Floor(($now - $p.CreationDate).TotalSeconds)) } else { 0 }
-  $command = if ($p.CommandLine) { $p.CommandLine -replace '\s+', ' ' } else { $p.Name }
-  "p $id $($p.ParentProcessId) $age $command"
+function Get-Programs {
+  Get-Sample
+  $sampled = [Diagnostics.Stopwatch]::StartNew()
+
+  $now = Get-Date
+  $isAnyRead = $false
+  $lines = foreach ($p in Get-CimInstance Win32_Process) {
+    $id = $p.ProcessId
+    $variables = [ProgramEnvironment]::SessionVariables($id)
+    if ($null -ne $variables -and $id -ne $PID) { $isAnyRead = $true }
+    # A value with a line break would add lines of its own.
+    foreach ($variable in $variables) { if ($variable -match '^\w+=[\w-]*\z') { "$id/environ:$variable" } }
+    # Bytes, whatever its name says.
+    "m $id $([math]::Floor($p.PrivatePageCount / 1KB)) 0 0"
+    $age = if ($p.CreationDate) { [math]::Max(0, [math]::Floor(($now - $p.CreationDate).TotalSeconds)) } else { 0 }
+    $command = if ($p.CommandLine) { $p.CommandLine -replace '\s+', ' ' } else { $p.Name }
+    "p $id $($p.ParentProcessId) $age $command"
+  }
+  # A security tool may forbid it: no list, rather than one that says the sessions run nothing.
+  if (-not $isAnyRead) { throw 'No program could be read.' }
+  $lines
+  Start-Sleep -Milliseconds ([math]::Max(0, 1000 - $sampled.ElapsedMilliseconds))
+  Get-Sample
 }
-# A security tool may forbid it: no list, rather than one that says the sessions run nothing.
-if (-not $isAnyRead) { throw 'No program could be read.' }
-$lines
-Start-Sleep -Milliseconds ([math]::Max(0, 1000 - $sampled.ElapsedMilliseconds))
-Get-Sample
+
+# In one go: on a saturated machine, each line written by itself waits for its turn.
+$text = @(Get-Machine)
+if ($Programs) { $text += Get-Programs }
+[Console]::Out.Write(($text -join "`n") + "`n")
