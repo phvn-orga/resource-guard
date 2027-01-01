@@ -348,6 +348,8 @@ async function tellShortage($: $, resource: Resource, machine: Machine) {
   if (!isInteractive) return
   const held = await read($, shortages)
   const s = held[resource]
+  // The processor has just been read again from the start: there is nothing to say of it yet.
+  if (resource === 'cpu' && machine.cpu === null) return
   const isHolding = shares !== null && holdsMuch(resource, shares)
   const told: ResourceGuardTold = isHolding ? 'holds' : 'wait'
   if (s === null || isRefused || s.told === told || s.told === 'holds') return
@@ -358,9 +360,14 @@ async function tellShortage($: $, resource: Resource, machine: Machine) {
   // The answer may come long after, in another shortage.
   const tell = (value: ResourceGuardTold | null) =>
     update($, shortages, now => (now[resource]?.since === s.since ? { ...now, [resource]: { ...now[resource], told: value } } : now))
+  const text = isHolding ? holdsText(resource, machine, shares!, await $.clock.now()) : waitText(resource, machine)
   await tell(told)
-  submit($, isHolding ? holdsText(resource, machine, shares!, await $.clock.now()) : waitText(resource, machine), async () => {
-    if ((await read($, shortages))[resource]?.since !== s.since) return
+  submit($, text, async () => {
+    if ((await read($, shortages))[resource]?.since !== s.since) {
+      // It ended, and left to the other one that the session had been told.
+      const other = resource === 'memory' ? 'cpu' : 'memory'
+      return update($, shortages, now => (now[other]?.told === 'wait' ? { ...now, [other]: { ...now[other], told: null } } : now))
+    }
     isRefused = true
     await tell(s.told)
   })
@@ -393,7 +400,7 @@ export async function besideResult($: $, agentId: string | undefined): Promise<s
     toldAgents.delete(agent)
     return told === undefined ? null : roomText(machine)
   }
-  const news = shortNow(going).filter(resource => short.includes(resource) && told?.[resource] !== going[resource]!.since)
+  const news = shortNow(going).filter(resource => short.includes(resource) && (resource === 'memory' || machine.cpu !== null) && told?.[resource] !== going[resource]!.since)
   if (news.length === 0) return null
   toldAgents.set(agent, { ...told, ...Object.fromEntries(news.map(resource => [resource, going[resource]!.since])) })
   return agentText(news, machine, shares, await $.clock.now())

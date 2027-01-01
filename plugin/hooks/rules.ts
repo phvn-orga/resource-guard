@@ -75,20 +75,25 @@ const AVERAGE_MS = 60_000
 const CLOSE_MS = 1_000
 
 export const cpuAfter = (last: CpuReading | null, counters: CpuCounters): CpuReading => {
-  const passed = last === null ? 0 : counters.at - last.counters.at
-  const total = last === null ? 0 : counters.total - last.counters.total
-  if (last === null || passed < 0 || total < 0 || counters.cores !== last.counters.cores) return { counters, cpu: null }
-  // The same reading again, or one too close to tell anything.
-  if (passed < CLOSE_MS || total === 0) return last
+  if (last === null) return { counters, cpu: null }
+  const passed = counters.at - last.counters.at
+  const total = counters.total - last.counters.total
+  // The computer slept, its clock was set or it started again: what was added in between says nothing.
+  if (Math.abs(passed) > AVERAGE_MS || (total < 0 && passed > 0) || counters.cores !== last.counters.cores) return { counters, cpu: null }
+  // The same reading again, an older one another session took, or one too close to tell anything.
+  if (passed < CLOSE_MS || total <= 0) return last
   const busy = Math.min(1, Math.max(0, (counters.busy - last.counters.busy) / total))
   // The system counts it over the cores in use: two programs bound to the same one are no saturation.
   const waited =
     counters.waited === null || last.counters.waited === null
       ? counters.queue / counters.cores
       : (busy * Math.max(0, counters.waited - last.counters.waited)) / passed
-  const before = last.cpu?.waiting ?? 0
-  const waiting = before + (1 - Math.exp(-passed / AVERAGE_MS)) * (100 * Math.min(1, waited) - before)
-  return { counters, cpu: { at: counters.at, cores: counters.cores, used: busy * counters.cores, waiting } }
+  // Older readings fade, and the first ones are the whole average until others come.
+  const weightOf = (ms: number) => 1 - Math.exp(-ms / AVERAGE_MS)
+  const before = last.cpu ?? { waiting: 0, covered: 0 }
+  const covered = before.covered + passed
+  const waiting = before.waiting + (weightOf(passed) / weightOf(covered)) * (100 * Math.min(1, waited) - before.waiting)
+  return { counters, cpu: { at: counters.at, cores: counters.cores, used: busy * counters.cores, waiting, covered } }
 }
 
 // ---- Shortages ----
@@ -128,6 +133,9 @@ export const limitsFrom = (options: Readonly<Record<string, unknown>>, total: nu
  */
 const ROOM_MS: PerResource<number> = { memory: 30_000, cpu: 0 }
 
+/** How much of the minute the average must cover to start or end a shortage. */
+const COVERED_MS = 45_000
+
 const shortageAfter = (resource: Resource, held: ResourceGuardShortage | null, isLow: boolean, hasRoom: boolean, now: number): ResourceGuardShortage | null => {
   if (held === null) return isLow ? { since: now, told: null, isWaiting: false, roomSince: null } : null
   if (!hasRoom) return held.roomSince === null ? held : { ...held, roomSince: null }
@@ -139,7 +147,7 @@ const shortageAfter = (resource: Resource, held: ResourceGuardShortage | null, i
 export const shortagesAfter = (held: ResourceGuardShortages, { memory, cpu }: Machine, limits: Limits, now: number): ResourceGuardShortages => {
   const after = {
     memory: shortageAfter('memory', held.memory, memory.available < limits.low, memory.available >= limits.room, now),
-    cpu: cpu === null ? held.cpu : shortageAfter('cpu', held.cpu, cpu.waiting >= limits.saturated, cpu.waiting < limits.calm, now),
+    cpu: cpu === null || cpu.covered < COVERED_MS ? held.cpu : shortageAfter('cpu', held.cpu, cpu.waiting >= limits.saturated, cpu.waiting < limits.calm, now),
   }
   // One is over while the other goes on: a session told to start nothing heavy,
   // or that waits, hears that there is room once both are.
@@ -247,8 +255,8 @@ export type Programs = {
 }
 
 type Process = { pid: number; parent: number; age: number; commandLine: string; own: number; shared: number }
-/** The time each process has had of the cores, in the unit of `total`, the time of every core added together. */
-type Sample = { total: number; cores: number; times: Map<number, { parent: number; start: number; time: number }> }
+/** The time each process has had of the cores, in the unit of `total`, the time of every core added together. `hasEnded` when it includes that of the children it waited for. */
+type Sample = { total: number; cores: number; hasEnded: boolean; times: Map<number, { parent: number; start: number; time: number }> }
 type Origin = { session: Session; conversation: string; isProgram: boolean }
 
 /** What programs.sh and machine.ps1 print, process by process. */
@@ -276,7 +284,7 @@ const read = (text: string) => {
       processes.set(pid, { pid, parent: Number(process[2]), age: Number(process[3]), commandLine: process[4]!, own: 0, shared: 0 })
     } else if (time) {
       const [first, second, third, fourth] = time[2]!.split(' ').map(Number)
-      if (time[1] === 's') samples.push({ total: first!, cores: second!, times: new Map() })
+      if (time[1] === 's') samples.push({ total: first!, cores: second!, hasEnded: third === 1, times: new Map() })
       else samples.at(-1)?.times.set(first!, { parent: second!, start: third!, time: fourth! })
     }
   }
@@ -287,15 +295,15 @@ const read = (text: string) => {
 /**
  * The cores each process kept busy between the two samples, with those of the
  * processes it started that have ended since: a build runs many that live less
- * than a second. Their whole time is added to their parent's as they end, and
- * what they had at the first sample is taken off.
+ * than a second. On Linux their whole time is added to their parent's as they
+ * end, and what they had at the first sample is taken off.
  */
 const coresUsed = ([before, after]: readonly Sample[]): ReadonlyMap<number, number> => {
   if (before === undefined || after === undefined || after.total <= before.total) return new Map()
   const isSame = (pid: number) => before.times.get(pid)?.start === after.times.get(pid)?.start
   const spent = new Map([...after.times].map(([pid, t]) => [pid, t.time - (isSame(pid) ? before.times.get(pid)!.time : 0)]))
   for (const [pid, t] of before.times) {
-    if (isSame(pid)) continue
+    if (!after.hasEnded || isSame(pid)) continue
     let parent = t.parent
     for (let i = 0; i < before.times.size && before.times.has(parent) && !isSame(parent); i++) parent = before.times.get(parent)!.parent
     if (isSame(parent)) spent.set(parent, spent.get(parent)! - t.time)
@@ -471,8 +479,8 @@ const expectedOf = ({ memory, cores }: Launch): Take => ({ memory: memory ?? 0, 
 
 /**
  * The launches still to come, and what they have yet to take; `shown` are those
- * that are all in the figures. A session's launches show together, in what it
- * took since the first.
+ * that are in the figures for good. A session's launches show together, in what
+ * it took since the first.
  */
 export const launchesToCome = (launches: readonly Launch[], shares: Shares, now: number): { list: Launch[]; rest: Take; shown: Launch[] } => {
   const totals = totalsOf(shares.others).set(shares.me, shares.held)
@@ -492,7 +500,8 @@ export const launchesToCome = (launches: readonly Launch[], shares: Shares, now:
     const own = { memory: toCome('memory'), cores: toCome('cores') }
     rest = add(rest, own)
     if (isNothing(expected) || !isNothing(own)) return given
-    shown.push(...given)
+    // Any short command keeps cores busy for a second: a launch that expects some may still be to come.
+    if (expected.cores === 0) shown.push(...given)
     return []
   })
   return { list: list.sort((a, b) => a.at - b.at), rest, shown }
@@ -608,9 +617,11 @@ const forecastText = ({ memory, cpu }: Machine, launch: Launch | null, launches:
   }
   if (toCome.cores > 0 && cpu !== null) {
     const left = cpu.cores - cpu.used - toCome.cores
+    // A build rightly asks for every core, and something always uses a little of one.
+    const isTight = -left > (cpu.cores * limits.calm) / 100
     sentences.push(
-      left >= 0
-        ? `Once ${whose('cores')} has started, about ${coresText(left)} would stay free.`
+      !isTight
+        ? `Once ${whose('cores')} has started, ${left >= 1 ? `about ${coresText(left)} would stay free` : 'every core would be busy'}.`
         : `Once ${whose('cores')} has started, about ${coresText(-left)} would be missing, and everything would slow down, your launch included. Give it fewer parallel jobs, start it later, or first stop what no longer serves.${first}`,
     )
   }

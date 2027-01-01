@@ -55,40 +55,53 @@ describe('the processor', () => {
     expect(cpuCountersFrom('', null, NOW)).toBe(null)
   })
 
+  /** Readings every five seconds, under the same load. */
+  const during = (seconds: number, load: Parameters<typeof counters>[1], last: CpuReading | null = null, from = 0) =>
+    Array.from({ length: seconds / 5 + 1 }, (_, i) => counters(from + i * 5, load)).reduce(cpuAfter, last)!
+
   test('takes two readings to tell the cores in use', () => {
-    expect(after([0, { busy: 0 }])).toBe(null)
-    expect(after([0, { busy: 0 }], [5, { busy: 0.5, waited: 0 }])).toMatchObject({ at: NOW + 5_000, cores: 4, used: 2, waiting: 0 })
+    expect(during(0, { busy: 0 }).cpu).toBe(null)
+    expect(during(5, { busy: 0.5, waited: 0 }).cpu).toEqual({ at: NOW + 5_000, cores: 4, used: 2, waiting: 0, covered: 5_000 })
   })
 
   test('a build that uses every core makes nobody wait', () => {
-    expect(after([0, { busy: 0, waited: 0 }], [300, { busy: 1, waited: 0 }])).toMatchObject({ used: 4, waiting: 0 })
+    expect(during(300, { busy: 1, waited: 0 }).cpu).toMatchObject({ used: 4, waiting: 0 })
   })
 
-  test('the wait is averaged over a minute: a short one weighs little, one that lasts takes over', () => {
-    expect(after([0, { busy: 0, waited: 0 }], [5, { busy: 1, waited: 1 }])!.waiting).toBeLessThan(10)
-    const minute = Array.from({ length: 13 }, (_, i): Parameters<typeof counters> => [i * 5, { busy: 1, waited: 1 }])
-    expect(Math.round(after(...minute)!.waiting)).toBe(63)
+  test('the wait is averaged over a minute, from the first readings on', () => {
+    expect(Math.round(during(5, { busy: 1, waited: 1 }).cpu!.waiting)).toBe(100)
+    const calm = during(300, { busy: 1, waited: 0 })
+    const then = (seconds: number) => {
+      // The counters go on from where they were, a program now waiting all the time.
+      const added = Array.from({ length: seconds / 5 }, (_, i) => ({ ...counters(305 + i * 5, { busy: 1, waited: 0 }), waited: (i + 1) * 5_000 }))
+      return Math.round(added.reduce(cpuAfter, calm).cpu!.waiting)
+    }
+    expect([then(5), then(60)]).toEqual([8, 63])
   })
 
   test('programs that share one core while the others rest are no saturation', () => {
-    expect(Math.round(after([0, { busy: 0, waited: 0 }], [600, { busy: 0.25, waited: 1 }])!.waiting)).toBe(25)
+    expect(Math.round(during(60, { busy: 0.25, waited: 1 }).cpu!.waiting)).toBe(25)
   })
 
   test('where the system does not count the wait, the programs that want a core and have none tell it', () => {
-    expect(Math.round(after([0, { busy: 0 }], [600, { busy: 1, running: 6 }])!.waiting)).toBe(50)
-    expect(Math.round(after([0, { busy: 0 }], [600, { busy: 1, running: 40 }])!.waiting)).toBe(100)
+    expect(Math.round(during(60, { busy: 1, running: 6 }).cpu!.waiting)).toBe(50)
+    expect(Math.round(during(60, { busy: 1, running: 40 }).cpu!.waiting)).toBe(100)
   })
 
-  test('the same reading again changes nothing, and one that goes backwards starts over', () => {
-    const first = cpuAfter(null, counters(0, { busy: 0 }))
-    const second = cpuAfter(first, counters(15, { busy: 1 }))
-    expect(cpuAfter(second, counters(15, { busy: 1 }))).toBe(second)
-    expect(cpuAfter(second, counters(3, { busy: 1 })).cpu).toBe(null)
+  test('the same reading again, or an older one, changes nothing', () => {
+    const last = during(60, { busy: 1, waited: 1 })
+    expect(cpuAfter(last, counters(60, { busy: 1, waited: 1 }))).toBe(last)
+    expect(cpuAfter(last, counters(58, { busy: 1, waited: 1 }))).toBe(last)
+  })
+
+  test('starts over once the computer has slept', () => {
+    const last = during(60, { busy: 1, waited: 1 })
+    expect(cpuAfter(last, { ...counters(62, { busy: 1, waited: 1 }), at: NOW + 3_600_000 }).cpu).toBe(null)
   })
 })
 
 const MEMORY = { at: NOW, total: 30 * GIB, available: 8 * GIB, swapTotal: 8 * GIB, swapUsed: 2 * GIB, pressure: 0 }
-const CPU = { at: NOW, cores: 20, used: 6, waiting: 0 }
+const CPU = { at: NOW, cores: 20, used: 6, waiting: 0, covered: 600_000 }
 const machine = (available = MEMORY.available, waiting = 0, used = CPU.used): Machine => ({ memory: { ...MEMORY, available }, cpu: { ...CPU, waiting, used } })
 
 describe('a shortage', () => {
@@ -128,6 +141,10 @@ describe('a shortage', () => {
   test('goes on while the processor could not be read', () => {
     const held = { memory: null, cpu: started(NOW) }
     expect(shortagesAfter(held, { memory: MEMORY, cpu: null }, limits, NOW)).toBe(held)
+    // Nor do the first readings end it, nor start one.
+    const first = (waiting: number) => ({ memory: MEMORY, cpu: { ...CPU, waiting, covered: 40_000 } })
+    expect(shortagesAfter(held, first(0), limits, NOW)).toBe(held)
+    expect(shortagesAfter(nothing, first(100), limits, NOW)).toBe(nothing)
   })
 
   test('that ends while the other goes on leaves it those who wait for room', () => {
@@ -231,8 +248,8 @@ describe('the programs of a session', () => {
 describe('the cores each program uses', () => {
   const PROCESSES: Process[] = [{ pid: 10, ...CLAUDE }, { pid: 11, session: 10, args: 'make' }]
   // `c <pid> <parent> <start> <time>`: in a second of these two cores, 200 in all.
-  const used = (processes: Process[], before: string[], after: string[]) =>
-    programsFrom([printed(processes), 's 1000 2', ...before, 's 1200 2', ...after].join('\n'), NOW).list.map(p => [p.pid, p.cores])
+  const used = (processes: Process[], before: string[], after: string[], hasEnded = 1) =>
+    programsFrom([printed(processes), `s 1000 2 ${hasEnded}`, ...before, `s 1200 2 ${hasEnded}`, ...after].join('\n'), NOW).list.map(p => [p.pid, p.cores])
 
   test('are what it and what it started had between the two samples', () => {
     expect(used([...PROCESSES, { pid: 12, parent: 11 }], ['c 11 1 5 400', 'c 12 11 6 30'], ['c 11 1 5 420', 'c 12 11 6 110'])).toEqual([[11, 1]])
@@ -241,6 +258,10 @@ describe('the cores each program uses', () => {
   test('count what ended in between, without what it had before', () => {
     // 12 had 50 already. It ended, then another that lived less than a second.
     expect(used(PROCESSES, ['c 11 1 5 400', 'c 12 11 6 50', 'c 13 12 6 10'], ['c 11 1 5 560'])).toEqual([[11, 1]])
+  })
+
+  test('are not lowered by what has ended where the system adds nothing for it', () => {
+    expect(used(PROCESSES, ['c 11 1 5 400', 'c 12 11 6 5000'], ['c 11 1 5 500'], 0)).toEqual([[11, 1]])
   })
 
   test('are all of its time for one that has just started, its process id used before or not', () => {
@@ -305,12 +326,13 @@ describe('an announced launch', () => {
     expect(at(5096)).toEqual({ list: [], rest: take(0), shown: [launch()] })
   })
 
-  test('counts its cores in the same way, until both have shown', () => {
+  test('counts its cores in the same way, but is not done with once they show', () => {
     const given = launch({ cores: 8, held: take(1000, 1) })
     const at = (memory: number, cores: number) => launchesToCome([given], shares(0, [2, memory, cores]), NOW)
     expect(at(2000, 4).rest).toEqual(take(3096, 5))
     expect(at(2000, 12)).toMatchObject({ list: [given], rest: take(3096, 0) })
-    expect(at(6000, 12)).toMatchObject({ list: [], shown: [given] })
+    // Any command may have kept those cores busy for a second: it is not done with.
+    expect(at(6000, 12)).toMatchObject({ list: [], rest: take(0), shown: [] })
   })
 
   test('counts in full when it came after the programs were listed', () => {
@@ -390,6 +412,7 @@ describe('the answer of the tool', () => {
     const text = answer({ launch: mine })
     expect(text).toContain('Once yours has started, about 6 cores would stay free.')
     expect(text).not.toContain('would be left')
+    expect(answer({ launch: { ...mine, cores: 19 } })).toContain('every core would be busy.')
     expect(answer({ launch: { ...mine, cores: 20 } })).toContain('about 6 cores would be missing, and everything would slow down, your launch included. Give it fewer parallel jobs')
   })
 

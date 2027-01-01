@@ -71,9 +71,9 @@ const machine = (on: any, world: World = {}) => {
         `m ${p.pid} ${p.memory * 1024} 0 0`,
         `p ${p.pid} 1 600 ${p.name ?? 'tool'}`,
       ]),
-      `s 0 ${CORES}`,
+      `s 0 ${CORES} 1`,
       ...w.programs.map(p => `c ${p.pid} 1 1 0`),
-      `s ${100 * CORES} ${CORES}`,
+      `s ${100 * CORES} ${CORES} 1`,
       ...w.programs.map(p => `c ${p.pid} 1 1 ${100 * (p.cores ?? 0)}`),
     ].join('\n')
   on('tool.register', (_: any, e: any) => (seen.registered.push(e.name), { value: { tool: `mcp__resource-guard__${e.name}` } }))
@@ -475,6 +475,35 @@ describe('when the processor is saturated', () => {
     w.wanted = 5
     await clock.advance(2 * MINUTE)
     expect(seen.prompts.at(-1)).toContain(AGAIN)
+  })
+
+  test('a mod loaded again in the middle of it ends nothing, and loses no alert', async ($, on) => {
+    const held = { since: NOW - MINUTE, told: null, isWaiting: false, roomSince: null }
+    const { clock, seen, state } = machine(on, { programs: [spinning(7)], wanted: SATURATED })
+    state.shortages = { shape: 'shortages-1', value: { memory: null, cpu: held } }
+    await start($, clock)
+    expect(await bash($, 'a1')).toMatchObject({ result: expect.anything() })
+    await clock.advance(20_000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain('The processor is saturated')
+    await clock.advance(MINUTE)
+    expect(seen.prompts).toHaveLength(1)
+  })
+
+  test('a memory alert that never entered does not stand for the one of the processor', async ($, on) => {
+    let ignore = () => {}
+    const answer = new Promise<void>(resolve => (ignore = resolve))
+    const { w, clock, seen } = machine(on, { programs: [mine(5000)], available: LOW, wanted: SATURATED, isRefusing: true, answer })
+    await start($, clock)
+    await clock.advance(MINUTE)
+    w.available = ROOM
+    await clock.advance(MINUTE)
+    ignore()
+    await clock.settle()
+    w.isRefusing = false
+    await begin($)
+    await clock.advance(5_000)
+    expect(seen.prompts.at(-1)).toContain(WAIT)
   })
 
   test('on Windows, the programs that wait are counted from PowerShell', async ($, on) => {

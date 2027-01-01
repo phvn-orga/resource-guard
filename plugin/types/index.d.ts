@@ -28,6 +28,8 @@ export type ResourceGuardCpu = {
    * as there are cores want to.
    */
   waiting: number
+  /** Since how long it is measured (ms): under a minute, the average covers no more than that. */
+  covered: number
 }
 
 /** A program a session started, with everything it started in turn. */

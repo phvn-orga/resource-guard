@@ -7,10 +7,11 @@
 # two samples of what each has had of the processor.
 cd /proc || exit 1
 
-# `s <time of every core> <cores>`, then `c <pid> <parent> <start> <time>`, all
-# in clock ticks: a process's time includes that of the children it waited for.
+# `s <time of every core> <cores> 1`, then `c <pid> <parent> <start> <time>`, all
+# in clock ticks. The 1 says that a process's time includes that of the children
+# it waited for.
 sample() {
-  awk '/^cpu /{ for (i = 2; i <= 9; i++) total += $i } /^cpu[0-9]/{ cores++ } END { printf "s %.0f %d\n", total, cores }' stat
+  awk '/^cpu /{ for (i = 2; i <= 9; i++) total += $i } /^cpu[0-9]/{ cores++ } END { printf "s %.0f %d 1\n", total, cores }' stat
   # The name comes second, in parentheses, and may hold anything, spaces included.
   cat [0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9]*\) (.*) . /\1 /p' | awk 'NF > 40 { print "c", $1, $2, $20, $12 + $13 + $14 + $15 }'
 }

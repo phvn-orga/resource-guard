@@ -10,12 +10,17 @@ $cores = [Environment]::ProcessorCount
 # The time every core has had, from a start that does not matter: only differences are used.
 function Get-CoresTime { [long]([DateTime]::UtcNow.Ticks / 1e4) * $cores }
 
-# How many threads wait for a core. First, before the readings below add their own.
-"procs_waiting $((Get-CimInstance Win32_PerfRawData_PerfOS_System).ProcessorQueueLength)"
-# The process that stands for the cores at rest.
-$idle = [long]((Get-CimInstance Win32_Process -Filter 'ProcessId=0').KernelModeTime / 1e4)
-"cpu $((Get-CoresTime) - $idle) 0 0 $idle"
-for ($i = 0; $i -lt $cores; $i++) { "cpu$i" }
+try {
+  # How many threads wait for a core. First, before the readings below add their own.
+  $queue = (Get-CimInstance Win32_PerfRawData_PerfOS_System).ProcessorQueueLength
+  # The process that stands for the cores at rest.
+  $idle = [long]((Get-CimInstance Win32_Process -Filter 'ProcessId=0').KernelModeTime / 1e4)
+  "procs_waiting $queue"
+  "cpu $((Get-CoresTime) - $idle) 0 0 $idle"
+  for ($i = 0; $i -lt $cores; $i++) { "cpu$i" }
+} catch {
+  # Performance counters are disabled or broken on some machines: the memory is still worth telling.
+}
 
 $os = Get-CimInstance Win32_OperatingSystem
 "MemTotal: $($os.TotalVisibleMemorySize) kB"
@@ -26,10 +31,11 @@ $os = Get-CimInstance Win32_OperatingSystem
 "CommitFree: $($os.FreeVirtualMemory) kB"
 if (-not $Programs) { exit 0 }
 
-# `s <time of every core> <cores>`, then `c <pid> <parent> <start> <time>`.
+# `s <time of every core> <cores> 0`, then `c <pid> <parent> <start> <time>`. The 0
+# says that the time of a process that has ended is not added to its parent's.
 function Get-Sample {
   $processes = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate, KernelModeTime, UserModeTime
-  "s $(Get-CoresTime) $cores"
+  "s $(Get-CoresTime) $cores 0"
   foreach ($p in $processes) {
     $start = if ($p.CreationDate) { [long]($p.CreationDate.Ticks / 1e4) } else { 0 }
     "c $($p.ProcessId) $($p.ParentProcessId) $start $([long](($p.KernelModeTime + $p.UserModeTime) / 1e4))"
