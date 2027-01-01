@@ -24,6 +24,8 @@ type World = {
   delay?: number
   /** Prompts do not enter. */
   isRefusing?: boolean
+  /** What prompts wait for before they enter or not. */
+  answer?: Promise<unknown>
   store?: Record<string, unknown>
 }
 
@@ -84,7 +86,12 @@ const machine = (on: any, world: World = {}) => {
     version += 1
     return { value: { isSet: true, version } }
   })
-  on('prompt.submit', (_: any, e: any) => (seen.prompts.push(e.text), w.isRefusing ? { drop: 'a Stop stands' } : { text: e.text }))
+  on('prompt.submit', async (_: any, e: any) => {
+    seen.prompts.push(e.text)
+    const isDropped = w.isRefusing
+    await w.answer
+    return isDropped ? { drop: 'a Stop stands' } : { text: e.text }
+  })
   on('session.append', (_: any, e: any, next: any) => (seen.rows.push(e.message.content[0].text), next(e)))
   on('ui.status', (_: any, e: any) => (seen.status.push(e.text), { value: undefined }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
@@ -207,7 +214,7 @@ describe('the sessions share their readings', () => {
     await start($, clock)
     const call = $.tool.call({ tool: TOOL } as any)
     await clock.advance(400)
-    store.set('programs', { value: { at: NOW + 300, value: { list: [], nested: {} }, takenUntil: 0 }, version: 2 })
+    store.set('programs', { value: { at: NOW + 300, value: { at: NOW + 300, list: [], nested: {} }, takenUntil: 0 }, version: 2 })
     await clock.advance(200)
     expect(((await call) as any).result).toContain('This session has no program running.')
     expect(lists()).toBe(0)
@@ -225,7 +232,7 @@ describe('the sessions share their readings', () => {
   })
 
   test('a list too old is not given in place of the one that is slow to come', async ($, on) => {
-    const old = { list: [{ pid: 11, name: 'java', memory: 9000, startedAt: 0, session: ME, conversation: 'c10', isLeft: false }], nested: {} }
+    const old = { at: NOW - 3_600_000, list: [{ pid: 11, name: 'java', memory: 9000, startedAt: 0, session: ME, conversation: 'c10', isLeft: false }], nested: {} }
     const { clock } = machine(on, { store: { programs: { at: NOW - 3_600_000, value: old, takenUntil: NOW + 15_000 } } })
     await start($, clock)
     const call = $.tool.call({ tool: TOOL } as any)
@@ -301,6 +308,28 @@ describe('when memory runs low', () => {
     w.isRefusing = false
     await begin($)
     await clock.advance(20_000)
+    expect(seen.prompts).toHaveLength(2)
+  })
+
+  test('an alert refused during a turn is not sent at every reading', async ($, on) => {
+    const { clock, seen } = machine(on, { programs: [mine(9000)], available: LOW, isRefusing: true })
+    await begin($)
+    await start($, clock)
+    await clock.advance(30_000)
+    expect(seen.prompts).toHaveLength(1)
+  })
+
+  test('an alert ignored long after changes nothing to the next shortage', async ($, on) => {
+    let ignore = () => {}
+    const answer = new Promise<void>(resolve => (ignore = resolve))
+    const { w, clock, seen } = machine(on, { programs: [mine(9000)], available: LOW, isRefusing: true, answer })
+    await start($, clock)
+    w.available = ROOM
+    await clock.advance(40_000)
+    ignore()
+    await clock.settle()
+    Object.assign(w, { available: LOW, isRefusing: false })
+    await clock.advance(5_000)
     expect(seen.prompts).toHaveLength(2)
   })
 
@@ -396,6 +425,23 @@ describe('when there is room again', () => {
     expect(seen.status.at(-1)).toBe(undefined)
   })
 
+  test('the person is shown that it waits too when it could not be woken, through another shortage', async ($, on) => {
+    const { w, clock, seen } = machine(on, { available: LOW })
+    await start($, clock)
+    await begin($)
+    await ask($, clock, { what: 'a build' })
+    await end($)
+    w.isRefusing = true
+    await free(w, clock)
+    await clock.advance(5_000)
+    expect(seen.status.at(-1)).toContain('this session put a launch off')
+    w.available = LOW
+    await clock.advance(5_000)
+    expect(seen.status.at(-1)).toContain('Memory low')
+    await free(w, clock)
+    expect(seen.status.at(-1)).toContain('this session put a launch off')
+  })
+
   test('one that was told nothing is left alone', async ($, on) => {
     const { w, clock, seen } = machine(on, { available: LOW })
     await start($, clock)
@@ -431,6 +477,14 @@ describe('a subagent at work', () => {
     w.available = LOW
     await clock.advance(5_000)
     expect(((await bash($, 'a1')) as any).context[0]).toContain('running out of memory')
+  })
+
+  test('is not told before the programs are listed', async ($, on) => {
+    const { clock } = machine(on, { programs: [mine(9000)], available: LOW, delay: 3_000 })
+    await start($, clock)
+    expect(((await bash($, 'a1')) as any).context).toBe(undefined)
+    await clock.advance(3_000)
+    expect(((await bash($, 'a1')) as any).context[0]).toContain('java game.jar')
   })
 
   test('hears of it even when the programs cannot be listed', async ($, on) => {

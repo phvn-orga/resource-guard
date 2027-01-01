@@ -100,7 +100,9 @@ export async function start($: $, isAttended: boolean) {
 
 export function turnRuns(isRunning: boolean) {
   isTurnRunning = isRunning
-  if (isRunning) notice = undefined
+  if (!isRunning) return
+  notice = undefined
+  isRefused = false
 }
 
 // ---- Readings ----
@@ -213,7 +215,7 @@ export async function onTool($: $, input: Readonly<Record<string, unknown>>, age
       what: ask.what,
       memory: ask.memory,
       at: await $.clock.now(),
-      held: found?.mine.reduce((total, p) => total + p.memory, 0) ?? null,
+      held: found?.held ?? null,
     }
     await $.store.set(key, launch)
     await $.clock.sleep(TOGETHER_MS)
@@ -223,7 +225,7 @@ export async function onTool($: $, input: Readonly<Record<string, unknown>>, age
   const now = await $.clock.now()
   const others = await readLaunches($, now)
   others.delete(key)
-  const launches = launchesToCome([...others.values()], found ?? { me: session, mine: [], others: [], left: [] }, now)
+  const launches = launchesToCome([...others.values()], found ?? { me: session, at: 0, held: 0, mine: [], others: [], left: [] }, now)
   // Counted once: what it took may be given back before the launch expires.
   for (const [other, l] of others) if (launches.shown.includes(l)) await $.store.delete(other)
   const limits = limitsFrom(options, memory.total)
@@ -270,16 +272,17 @@ async function watch($: $) {
   const before = await read($, shortage)
   const after = shortageAfter(before, memory.available, limits, now)
   if (after !== before) await update($, shortage, s => shortageAfter(s, memory.available, limits, now))
-  isShort = after !== null && after.roomSince === null
   if (after === null) {
+    isShort = false
     shares = null
     isRefused = false
     if (before !== null) await tellRoom($, before, memory)
     show($, notice)
     return
   }
-  notice = undefined
   shares = (await listPrograms($, isWindows ? WINDOWS_LOW_MS : LOW_MS)) ?? shares
+  // Only now: a subagent is told once, with the programs when they are known.
+  isShort = after.roomSince === null
   const isHolding = shares !== null && holdsMuch(shares)
   if (after.roomSince === null) await tellShortage($, after, memory, isHolding)
   show($, statusText(memory, isHolding ? shares!.mine : null))
@@ -318,22 +321,27 @@ function leave($: $, text: string) {
 async function tellShortage($: $, s: ResourceGuardShortage, memory: ResourceGuardMemory, isHolding: boolean) {
   // In a session nobody is at, the main thread hears of it as a subagent does.
   if (!isInteractive) return
-  if (isTurnRunning) isRefused = false
   const told: ResourceGuardTold = isHolding ? 'holds' : 'wait'
-  if (s.told === told || s.told === 'holds') return
+  if (isRefused || s.told === told || s.told === 'holds') return
   // Between two turns, only a session that holds much is woken, and once.
-  if (!isTurnRunning && (!isHolding || isRefused || !(await canStartTurn($)))) return
+  if (!isTurnRunning && (!isHolding || !(await canStartTurn($)))) return
   await update($, shortage, held => held && { ...held, told })
-  submit($, isHolding ? holdsText(memory, shares!, await $.clock.now()) : waitText(memory), () => {
+  submit($, isHolding ? holdsText(memory, shares!, await $.clock.now()) : waitText(memory), async () => {
+    // The answer may come long after, in another shortage.
+    if ((await read($, shortage))?.since !== s.since) return
     isRefused = true
-    return update($, shortage, held => held && { ...held, told: s.told })
+    await update($, shortage, held => (held?.since === s.since ? { ...held, told: s.told } : held))
   })
 }
 
 async function tellRoom($: $, s: ResourceGuardShortage, memory: ResourceGuardMemory) {
   if (!isInteractive || (s.told === null && !s.isWaiting)) return
   const text = roomText(memory)
-  if (isTurnRunning || (s.isWaiting && (await canStartTurn($)))) return submit($, text, () => leave($, text))
+  if (isTurnRunning || (s.isWaiting && (await canStartTurn($))))
+    return submit($, text, () => {
+      if (s.isWaiting) notice = RESUME_STATUS
+      return leave($, text)
+    })
   if (s.isWaiting) notice = RESUME_STATUS
   await leave($, text)
 }

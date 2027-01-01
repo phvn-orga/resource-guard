@@ -155,6 +155,8 @@ describe('the programs of a session', () => {
 const program = (session: number, memory: number, name = 'tool') => ({ pid: session * 100 + Math.round(memory), name, memory, startedAt: NOW - 12 * MINUTE, session, conversation: `c${session}`, isLeft: false })
 const shares = (mine: number, ...others: [session: number, memory: number][]): Shares => ({
   me: 1,
+  at: NOW,
+  held: mine,
   mine: mine > 0 ? [program(1, mine)] : [],
   others: others.map(([session, memory]) => program(session, memory)),
   left: [],
@@ -174,6 +176,17 @@ describe('an announced launch', () => {
     expect(at(1000)).toEqual({ list: [launch()], memory: 4096, shown: [] })
     expect(at(2000).memory).toBe(3096)
     expect(at(5096)).toEqual({ list: [], memory: 0, shown: [launch()] })
+  })
+
+  test('counts in full when it came after the programs were listed', () => {
+    expect(launchesToCome([launch({ at: NOW + 1 })], shares(0, [2, 9000]), NOW + 1).memory).toBe(4096)
+  })
+
+  test('of a session started by an agent does not take that session for what it started', () => {
+    const found = programs({ pid: 10, ...CLAUDE }, { pid: 30, session: 10, args: 'claude -p go', own: 700, age: 300 }, { pid: 60, ...CLAUDE })
+    const own = sharesOf(found, 30, 'c30')
+    const given = { session: own.me, what: 'a build', memory: 600, at: NOW, held: own.held }
+    expect(launchesToCome([given], sharesOf(found, 60, 'c60'), NOW).memory).toBe(600)
   })
 
   test('counts in full when what its session held was not known', () => {

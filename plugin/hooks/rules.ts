@@ -128,6 +128,8 @@ const PROGRAM_MIN = 10
 
 /** The programs the sessions of the machine started. */
 export type Programs = {
+  /** When they were listed (ms). */
+  at: number
   list: OwnedProgram[]
   /** The sessions started by another one's agent, each with that one: their programs count as its own. */
   nested: Record<Session, Session>
@@ -256,6 +258,7 @@ export const programsFrom = (text: string, at: number): Programs & { toCloseFirs
   const spared = new Set<number>()
   for (const session of sessions) for (const p of ancestry(processes, session)) spared.add(p.pid)
   return {
+    at,
     list: list.filter(p => p.memory >= PROGRAM_MIN).sort((a, b) => b.memory - a.memory),
     nested,
     toCloseFirst: [...owners.keys()].filter(pid => !spared.has(pid)),
@@ -270,6 +273,10 @@ const sum = (programs: readonly ResourceGuardProgram[]) => programs.reduce((tota
 export type Shares = {
   /** The session these are for; the one whose agent started it, when there is one. */
   me: Session
+  /** When the programs were listed (ms). */
+  at: number
+  /** What `me` holds in all, as the other sessions count it. */
+  held: number
   mine: OwnedProgram[]
   others: OwnedProgram[]
   /** Left by sessions that have ended. */
@@ -283,7 +290,8 @@ export const sharesOf = (programs: Programs, session: Session, conversation: str
   const list = programs.list.filter(p => p.pid !== session)
   const isMine = (p: OwnedProgram) => (p.isLeft ? p.conversation === conversation : p.session === me)
   const rest = list.filter(p => !isMine(p))
-  return { me, mine: list.filter(isMine), others: rest.filter(p => !p.isLeft), left: rest.filter(p => p.isLeft) }
+  const held = sum(programs.list.filter(p => !p.isLeft && p.session === me))
+  return { me, at: programs.at, held, mine: list.filter(isMine), others: rest.filter(p => !p.isLeft), left: rest.filter(p => p.isLeft) }
 }
 
 const HOLDS_MIN = 1024
@@ -325,7 +333,7 @@ export const LAUNCH_MS = 5 * 60_000
  * together, in what it took since the first.
  */
 export const launchesToCome = (launches: readonly Launch[], shares: Shares, now: number): { list: Launch[]; memory: number; shown: Launch[] } => {
-  const totals = totalsOf(shares.others).set(shares.me, sum(shares.mine))
+  const totals = totalsOf(shares.others).set(shares.me, shares.held)
   const live = launches.filter(l => now - l.at < LAUNCH_MS)
   const shown: Launch[] = []
   let memory = 0
@@ -333,7 +341,9 @@ export const launchesToCome = (launches: readonly Launch[], shares: Shares, now:
     const given = live.filter(l => l.session === session)
     const expected = given.reduce((total, l) => total + (l.memory ?? 0), 0)
     const held = given.map(l => l.held).filter(h => h !== null)
-    const taken = held.length < given.length ? 0 : Math.max(0, (totals.get(session) ?? 0) - Math.min(...held))
+    // Nothing is known of what it took when it was announced after the programs were listed.
+    const isKnown = held.length === given.length && given.every(l => l.at <= shares.at)
+    const taken = !isKnown ? 0 : Math.max(0, (totals.get(session) ?? 0) - Math.min(...held))
     const rest = Math.max(0, expected - taken)
     memory += rest
     if (expected === 0 || rest > 0) return given
