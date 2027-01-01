@@ -52,27 +52,26 @@ public static class ProgramEnvironment
 
     static long ReadNumber(IntPtr process, long address) { return BitConverter.ToInt64(Read(process, address, 8), 0); }
 
+    // Null when the program could not be read: it has ended, it is another user's, or something forbids it.
     public static string[] SessionVariables(int id)
     {
         var found = new List<string>();
         var process = OpenProcess(QueryInformation | ReadMemory, false, id);
-        // A program of another user, or of the system.
-        if (process == IntPtr.Zero) return found.ToArray();
+        if (process == IntPtr.Zero) return null;
         try
         {
             BasicInformation information;
             int read;
-            if (NtQueryInformationProcess(process, 0, out information, Marshal.SizeOf(typeof(BasicInformation)), out read) != 0) return found.ToArray();
+            if (NtQueryInformationProcess(process, 0, out information, Marshal.SizeOf(typeof(BasicInformation)), out read) != 0) return null;
             var parameters = ReadNumber(process, information.Block.ToInt64() + Parameters);
             var size = ReadNumber(process, parameters + VariablesSize);
-            if (size <= 0 || size > LargestBlock) return found.ToArray();
+            if (size <= 0 || size > LargestBlock) return null;
             var variables = Encoding.Unicode.GetString(Read(process, ReadNumber(process, parameters + Variables), size));
             foreach (var variable in variables.Split('\0'))
                 if (variable.StartsWith("CLAUDE_CODE_SESSION_ID=") || variable.StartsWith("CLAUDE_CODE_CHILD_SESSION=") || variable.StartsWith("CLAUDE_PID="))
                     found.Add(variable);
         }
-        // It ended while being read.
-        catch (InvalidOperationException) { }
+        catch (InvalidOperationException) { return null; }
         finally { CloseHandle(process); }
         return found.ToArray();
     }
@@ -80,13 +79,18 @@ public static class ProgramEnvironment
 '@
 
 $now = Get-Date
+$isAnyRead = $false
 $lines = foreach ($p in Get-CimInstance Win32_Process) {
   $id = $p.ProcessId
-  foreach ($variable in [ProgramEnvironment]::SessionVariables($id)) { "$id/environ:$variable" }
+  $variables = [ProgramEnvironment]::SessionVariables($id)
+  if ($null -ne $variables -and $id -ne $PID) { $isAnyRead = $true }
+  foreach ($variable in $variables) { "$id/environ:$variable" }
   # Bytes, whatever its name says.
   "m $id $([math]::Floor($p.PrivatePageCount / 1KB)) 0 0"
   $age = if ($p.CreationDate) { [math]::Max(0, [math]::Floor(($now - $p.CreationDate).TotalSeconds)) } else { 0 }
   $command = if ($p.CommandLine) { $p.CommandLine -replace '\s+', ' ' } else { $p.Name }
   "p $id $($p.ParentProcessId) $age $command"
 }
+# A security tool may forbid it: no list, rather than one that says the sessions run nothing.
+if (-not $isAnyRead) { throw 'No program could be read.' }
 $lines

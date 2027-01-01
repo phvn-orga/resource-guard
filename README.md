@@ -57,7 +57,7 @@ Memory is low under 10% of the total. There is room again from 15%, once it has 
 
 The message says that it comes from the mod, not from you. It enters a running turn at its next step. Once there is room again, the sessions that were told hear of it. An idle one is woken for that only when it had announced a launch during the shortage.
 
-An idle session whose prompt cache has expired would read its whole context again. With auto-model, you are asked first. Without it, the session is not woken, and a line under the prompt shows you what it holds.
+An idle session whose prompt cache has expired would read its whole context again. With auto-model, you are asked first. Without it, the session is not woken, and a line under the prompt shows you what it holds. If it had put a launch off, the line also tells you once memory is back.
 
 ## Options
 

@@ -10,9 +10,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { ResourceGuardMemory, ResourceGuardProgram, ResourceGuardShortage } from '../types'
+import type { ResourceGuardMemory, ResourceGuardProgram, ResourceGuardShortage, ResourceGuardTold } from '../types'
 import {
   LAUNCH_MS,
+  RESUME_STATUS,
   TOOL,
   agentText,
   answerText,
@@ -62,10 +63,16 @@ let session = 0
 let isTurnRunning = false
 let timer: { cancel: () => void } | undefined
 let isTicking = false
-// The programs while memory is low, for the subagents.
+// The programs while memory is low; null when they could not be listed.
 let shares: Shares | null = null
-// The subagents told of a shortage. The main thread stands here too, as '', in a session nobody is at.
-const toldAgents = new Set<string>()
+// Memory is low, as of the last reading.
+let isShort = false
+// The subagents told of a shortage, with when it started. The main thread stands here too, as '', in a session nobody is at.
+const toldAgents = new Map<string, number>()
+// The last alert did not enter (a Stop, or the person ignored it): none is sent again until a turn runs.
+let isRefused = false
+// What the person is told once the shortage is over, until the next turn.
+let notice: string | undefined
 // What the line under the prompt says.
 let shown: string | undefined
 
@@ -93,6 +100,7 @@ export async function start($: $, isAttended: boolean) {
 
 export function turnRuns(isRunning: boolean) {
   isTurnRunning = isRunning
+  if (isRunning) notice = undefined
 }
 
 // ---- Readings ----
@@ -101,12 +109,14 @@ type Shared<T> = { at: number; value: T | null; takenUntil: number }
 
 // PowerShell takes half a second to answer, and over ten when it starts for the first time.
 const TAKEN_MS = 30_000
-const WAIT_MS = 4_000
+/** How long to wait for a reading another session takes, and how old the one given in its place may be. */
+const WAIT_MS = 6_000
+const STALE_MS = 60_000
 
 /**
  * A reading the sessions share: the last one when it is recent enough, else a
  * new one, taken by a single session while the others wait for it. Null when
- * it failed.
+ * it failed, or takes too long.
  */
 async function shared<T>($: $, key: string, maxAgeMs: number, measure: (at: number) => Promise<T>): Promise<T | null> {
   const askedAt = await $.clock.now()
@@ -117,7 +127,7 @@ async function shared<T>($: $, key: string, maxAgeMs: number, measure: (at: numb
     if (held && Math.abs(now - held.at) <= maxAgeMs) return held.value
     const isTaken = held !== undefined && held.takenUntil > now && held.takenUntil <= now + TAKEN_MS
     if (isTaken) {
-      if (now - askedAt >= WAIT_MS) return held.value
+      if (now - askedAt >= WAIT_MS) return now - held.at <= STALE_MS ? held.value : null
       await $.clock.sleep(200)
       continue
     }
@@ -203,7 +213,7 @@ export async function onTool($: $, input: Readonly<Record<string, unknown>>, age
       what: ask.what,
       memory: ask.memory,
       at: await $.clock.now(),
-      held: found?.mine.reduce((total, p) => total + p.memory, 0) ?? 0,
+      held: found?.mine.reduce((total, p) => total + p.memory, 0) ?? null,
     }
     await $.store.set(key, launch)
     await $.clock.sleep(TOGETHER_MS)
@@ -213,6 +223,9 @@ export async function onTool($: $, input: Readonly<Record<string, unknown>>, age
   const now = await $.clock.now()
   const others = await readLaunches($, now)
   others.delete(key)
+  const launches = launchesToCome([...others.values()], found ?? { me: session, mine: [], others: [], left: [] }, now)
+  // Counted once: what it took may be given back before the launch expires.
+  for (const [other, l] of others) if (launches.shown.includes(l)) await $.store.delete(other)
   const limits = limitsFrom(options, memory.total)
   // The agent that calls in a shortage waits for its end to start what it announced.
   await update($, shortage, s => {
@@ -225,10 +238,10 @@ export async function onTool($: $, input: Readonly<Record<string, unknown>>, age
       memory,
       shares: found,
       launch,
-      launches: launchesToCome([...others.values()], found ?? { me: session, mine: [], others: [], left: [] }, now),
+      launches,
       limits,
       isShort: current !== null && current.roomSince === null,
-      canBeTold: isInteractive,
+      canBeTold: isInteractive && agentId === undefined,
       now,
     }),
   }
@@ -257,12 +270,15 @@ async function watch($: $) {
   const before = await read($, shortage)
   const after = shortageAfter(before, memory.available, limits, now)
   if (after !== before) await update($, shortage, s => shortageAfter(s, memory.available, limits, now))
+  isShort = after !== null && after.roomSince === null
   if (after === null) {
     shares = null
-    show($, undefined)
+    isRefused = false
     if (before !== null) await tellRoom($, before, memory)
+    show($, notice)
     return
   }
+  notice = undefined
   shares = (await listPrograms($, isWindows ? WINDOWS_LOW_MS : LOW_MS)) ?? shares
   const isHolding = shares !== null && holdsMuch(shares)
   if (after.roomSince === null) await tellShortage($, after, memory, isHolding)
@@ -286,46 +302,57 @@ async function canStartTurn($: $): Promise<boolean> {
 }
 
 // Not waited for: it may be held until the person answers.
-function submit($: $, text: string) {
-  void $.prompt.submit({ text, wait: false }).catch(() => undefined)
+function submit($: $, text: string, onRefused: () => Promise<unknown>) {
+  void $.prompt
+    .submit({ text, wait: false })
+    .then(r => r.drop === undefined, () => false)
+    .then(hasEntered => (hasEntered ? undefined : onRefused()))
+    .catch(() => undefined)
+}
+
+/** A row the agent reads with the next prompt, whenever that is. */
+function leave($: $, text: string) {
+  return $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
 }
 
 async function tellShortage($: $, s: ResourceGuardShortage, memory: ResourceGuardMemory, isHolding: boolean) {
   // In a session nobody is at, the main thread hears of it as a subagent does.
   if (!isInteractive) return
-  if (isHolding && s.told !== 'holds') {
-    if (!isTurnRunning && !(await canStartTurn($))) return
-    await update($, shortage, held => held && { ...held, told: 'holds' as const })
-    submit($, holdsText(memory, shares!, await $.clock.now()))
-  } else if (!isHolding && s.told === null && isTurnRunning) {
-    await update($, shortage, held => held && { ...held, told: 'wait' as const })
-    submit($, waitText(memory))
-  }
+  if (isTurnRunning) isRefused = false
+  const told: ResourceGuardTold = isHolding ? 'holds' : 'wait'
+  if (s.told === told || s.told === 'holds') return
+  // Between two turns, only a session that holds much is woken, and once.
+  if (!isTurnRunning && (!isHolding || isRefused || !(await canStartTurn($)))) return
+  await update($, shortage, held => held && { ...held, told })
+  submit($, isHolding ? holdsText(memory, shares!, await $.clock.now()) : waitText(memory), () => {
+    isRefused = true
+    return update($, shortage, held => held && { ...held, told: s.told })
+  })
 }
 
 async function tellRoom($: $, s: ResourceGuardShortage, memory: ResourceGuardMemory) {
   if (!isInteractive || (s.told === null && !s.isWaiting)) return
   const text = roomText(memory)
-  if (isTurnRunning || (s.isWaiting && (await canStartTurn($)))) submit($, text)
-  // Nothing waits for it: it is read with the next prompt, whenever that is.
-  else await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+  if (isTurnRunning || (s.isWaiting && (await canStartTurn($)))) return submit($, text, () => leave($, text))
+  if (s.isWaiting) notice = RESUME_STATUS
+  await leave($, text)
 }
 
 /** What an agent reads with the result of its tool call: a subagent, or the main thread of a session nobody is at. */
 export async function besideResult($: $, agentId: string | undefined): Promise<string | null> {
   if (agentId === undefined && isInteractive) return null
   const agent = agentId ?? ''
-  const isTold = toldAgents.has(agent)
+  const told = toldAgents.get(agent)
   // The common case first: this runs at every call of every tool.
-  if (shares === null && !isTold) return null
+  if (!isShort && told === undefined) return null
   const s = await read($, shortage)
   const memory = await read($, lastMemory)
   if (memory === null) return null
-  if (s === null && isTold) {
+  if (s === null) {
     toldAgents.delete(agent)
-    return roomText(memory)
+    return told === undefined ? null : roomText(memory)
   }
-  if (s === null || s.roomSince !== null || isTold || shares === null) return null
-  toldAgents.add(agent)
-  return agentText(memory, shares, holdsMuch(shares), await $.clock.now())
+  if (s.roomSince !== null || told === s.since) return null
+  toldAgents.set(agent, s.since)
+  return agentText(memory, shares, await $.clock.now())
 }

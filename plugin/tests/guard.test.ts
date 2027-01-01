@@ -22,6 +22,8 @@ type World = {
   isListBroken?: boolean
   /** How long a reading takes (ms). */
   delay?: number
+  /** Prompts do not enter. */
+  isRefusing?: boolean
   store?: Record<string, unknown>
 }
 
@@ -82,7 +84,7 @@ const machine = (on: any, world: World = {}) => {
     version += 1
     return { value: { isSet: true, version } }
   })
-  on('prompt.submit', (_: any, e: any) => (seen.prompts.push(e.text), { text: e.text }))
+  on('prompt.submit', (_: any, e: any) => (seen.prompts.push(e.text), w.isRefusing ? { drop: 'a Stop stands' } : { text: e.text }))
   on('session.append', (_: any, e: any, next: any) => (seen.rows.push(e.message.content[0].text), next(e)))
   on('ui.status', (_: any, e: any) => (seen.status.push(e.text), { value: undefined }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
@@ -156,6 +158,16 @@ describe('the tool', () => {
     expect(store.has('launch/20//a build')).toBe(false)
   })
 
+  test('a launch that has shown is not counted again once it gives its memory back', async ($, on) => {
+    const shown = { session: OTHER, what: 'a build', memory: 4096, at: NOW, held: 1000 }
+    const { w, clock } = machine(on, { programs: [others(5096)], store: { 'launch/20//a build': shown } })
+    await start($, clock)
+    await ask($, clock)
+    w.programs = [others(1000)]
+    await clock.advance(5_000)
+    expect(((await ask($, clock)) as any).result).not.toContain('a build')
+  })
+
   test('the launches of a session that ends go with it', async ($, on) => {
     const other = { session: OTHER, what: 'a build', memory: 6144, at: NOW, held: 0 }
     const { clock, store } = machine(on, { store: { 'launch/20//a build': other } })
@@ -205,11 +217,20 @@ describe('the sessions share their readings', () => {
     const { clock, lists } = machine(on, { store: { programs: { at: 0, value: null, takenUntil: NOW + 15_000 } } })
     await start($, clock)
     const call = $.tool.call({ tool: TOOL } as any)
-    await clock.advance(4_000)
+    await clock.advance(6_000)
     expect(((await call) as any).result).toContain('The programs could not be listed.')
-    await clock.advance(11_000)
+    await clock.advance(9_000)
     await ask($, clock)
     expect(lists()).toBe(1)
+  })
+
+  test('a list too old is not given in place of the one that is slow to come', async ($, on) => {
+    const old = { list: [{ pid: 11, name: 'java', memory: 9000, startedAt: 0, session: ME, conversation: 'c10', isLeft: false }], nested: {} }
+    const { clock } = machine(on, { store: { programs: { at: NOW - 3_600_000, value: old, takenUntil: NOW + 15_000 } } })
+    await start($, clock)
+    const call = $.tool.call({ tool: TOOL } as any)
+    await clock.advance(6_000)
+    expect(((await call) as any).result).toContain('The programs could not be listed.')
   })
 
   test('with room, only the memory is read', async ($, on) => {
@@ -270,6 +291,17 @@ describe('when memory runs low', () => {
     w.programs = [mine(5000)]
     await clock.advance(20_000)
     expect(seen.prompts.map(p => p.includes(HOLDS))).toEqual([false, true])
+  })
+
+  test('an alert that did not enter is sent again once a turn runs, not before', async ($, on) => {
+    const { w, clock, seen } = machine(on, { programs: [mine(9000)], available: LOW, isRefusing: true })
+    await start($, clock)
+    await clock.advance(30_000)
+    expect(seen.prompts).toHaveLength(1)
+    w.isRefusing = false
+    await begin($)
+    await clock.advance(20_000)
+    expect(seen.prompts).toHaveLength(2)
   })
 
   test('on an expired cache, an idle session is not woken, and the person sees it', async ($, on) => {
@@ -351,6 +383,19 @@ describe('when there is room again', () => {
     expect(seen.prompts.at(-1)).toContain(AGAIN)
   })
 
+  test('on an expired cache without auto-model, the person is shown that it waits, until the next turn', async ($, on) => {
+    const { w, clock, seen } = machine(on, { available: LOW, isWarm: false })
+    await start($, clock)
+    await begin($)
+    await ask($, clock, { what: 'a build' })
+    await end($)
+    await free(w, clock)
+    expect(seen.status.at(-1)).toContain('this session put a launch off')
+    await begin($)
+    await clock.advance(5_000)
+    expect(seen.status.at(-1)).toBe(undefined)
+  })
+
   test('one that was told nothing is left alone', async ($, on) => {
     const { w, clock, seen } = machine(on, { available: LOW })
     await start($, clock)
@@ -375,6 +420,30 @@ describe('a subagent at work', () => {
     const after: any = await bash($, 'a1')
     expect(after.context[0]).toContain(AGAIN)
     expect(((await bash($, 'a1')) as any).context).toBe(undefined)
+  })
+
+  test('hears of a second shortage that began while it ran one command', async ($, on) => {
+    const { w, clock } = machine(on, { available: LOW })
+    await start($, clock)
+    await bash($, 'a1')
+    w.available = ROOM
+    await clock.advance(40_000)
+    w.available = LOW
+    await clock.advance(5_000)
+    expect(((await bash($, 'a1')) as any).context[0]).toContain('running out of memory')
+  })
+
+  test('hears of it even when the programs cannot be listed', async ($, on) => {
+    const { clock } = machine(on, { available: LOW, isListBroken: true })
+    await start($, clock)
+    expect(((await bash($, 'a1')) as any).context[0]).toContain('Start nothing heavy')
+  })
+
+  test('is asked to report what it put off, since it cannot be told later', async ($, on) => {
+    const { clock } = machine(on, { available: LOW })
+    await start($, clock)
+    const r: any = await ask($, clock, { what: 'a build' }, 'a1')
+    expect(r.result).toContain('report what was put off')
   })
 
   test('the main thread does not: it was sent a message', async ($, on) => {

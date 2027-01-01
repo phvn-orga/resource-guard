@@ -125,7 +125,8 @@ describe('the programs of a session', () => {
       [31, 10],
       [30, 10],
     ])
-    expect(sharesOf(found, 30, 'c30').mine).toHaveLength(2)
+    // It is not one of its own programs: it would be asked to stop itself.
+    expect(sharesOf(found, 30, 'c30').mine.map(p => p.pid)).toEqual([31])
   })
 
   test('whose session has ended belong to nobody, or to the conversation resumed elsewhere', () => {
@@ -143,6 +144,9 @@ describe('the programs of a session', () => {
       { pid: 40, session: 10, args: 'terminal', age: 900 },
       { pid: 41, parent: 40, session: 10, args: 'claude', age: 800 },
       { pid: 42, parent: 41, session: 41, args: 'vitest' },
+      // This one has started nothing yet.
+      { pid: 50, session: 10, args: 'terminal', age: 900 },
+      { pid: 51, parent: 50, session: 10, args: 'claude', age: 800 },
     )
     expect(toCloseFirst.sort()).toEqual([11, 42])
   })
@@ -167,9 +171,13 @@ describe('an announced launch', () => {
 
   test('counts until its session has taken as much since', () => {
     const at = (held: number) => launchesToCome([launch()], shares(0, [2, held]), NOW)
-    expect(at(1000)).toEqual({ list: [launch()], memory: 4096 })
+    expect(at(1000)).toEqual({ list: [launch()], memory: 4096, shown: [] })
     expect(at(2000).memory).toBe(3096)
-    expect(at(5096)).toEqual({ list: [], memory: 0 })
+    expect(at(5096)).toEqual({ list: [], memory: 0, shown: [launch()] })
+  })
+
+  test('counts in full when what its session held was not known', () => {
+    expect(launchesToCome([launch({ held: null })], shares(0, [2, 9000]), NOW).memory).toBe(4096)
   })
 
   test('counts for five minutes at most', () => {

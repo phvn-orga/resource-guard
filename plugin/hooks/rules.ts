@@ -103,6 +103,9 @@ export const nameOf = (commandLine: string): string => {
   return main === null ? program : `${program} ${main}`
 }
 
+/** Claude Code itself, by its name: one that has started nothing yet is known by nothing else. */
+const isClaudeCode = (name: string) => /^(claude|(node|bun) @anthropic-ai\/claude-code)$/i.test(name)
+
 /** What only starts something else: the program it runs is the one worth naming. */
 const isLauncher = (name: string) => /^(sh|bash|zsh|dash|fish|ksh|cmd|powershell|pwsh|conhost|env|timeout|nohup|setsid|nice|systemd-run|xvfb-run)$/i.test(name)
 
@@ -218,13 +221,18 @@ export const programsFrom = (text: string, at: number): Programs & { toCloseFirs
     owners.set(p.pid, { session, conversation: origin.conversation, isLeft })
   }
 
+  const sessions = new Set([...origins.values()].map(o => o.session))
+  for (const p of processes.values()) if (isClaudeCode(nameOf(p.commandLine))) sessions.add(p.pid)
+
   // One program: a process, and what it started in turn for the same session.
+  // A session started by an agent is one by itself, apart from what it runs.
   const members = new Map<number, Process[]>()
   for (const [pid, owner] of owners) {
     const line: Process[] = []
     for (const p of ancestry(processes, pid)) {
-      if (owners.get(p.pid)?.session !== owner.session) break
+      if (owners.get(p.pid)?.session !== owner.session || (sessions.has(p.pid) && p.pid !== pid)) break
       line.push(p)
+      if (sessions.has(p.pid)) break
     }
     const head = line.findLast(p => !isLauncher(nameOf(p.commandLine))) ?? line.at(-1)!
     members.set(head.pid, [...(members.get(head.pid) ?? []), processes.get(pid)!])
@@ -246,7 +254,7 @@ export const programsFrom = (text: string, at: number): Programs & { toCloseFirs
   })
 
   const spared = new Set<number>()
-  for (const { session } of origins.values()) for (const p of ancestry(processes, session)) spared.add(p.pid)
+  for (const session of sessions) for (const p of ancestry(processes, session)) spared.add(p.pid)
   return {
     list: list.filter(p => p.memory >= PROGRAM_MIN).sort((a, b) => b.memory - a.memory),
     nested,
@@ -271,9 +279,11 @@ export type Shares = {
 /** `session` is the process id of the session's Claude Code, `conversation` its id: a resumed conversation keeps what it left running. */
 export const sharesOf = (programs: Programs, session: Session, conversation: string): Shares => {
   const me = programs.nested[session] ?? session
+  // A session started by an agent is a program of that one's session, not its own.
+  const list = programs.list.filter(p => p.pid !== session)
   const isMine = (p: OwnedProgram) => (p.isLeft ? p.conversation === conversation : p.session === me)
-  const rest = programs.list.filter(p => !isMine(p))
-  return { me, mine: programs.list.filter(isMine), others: rest.filter(p => !p.isLeft), left: rest.filter(p => p.isLeft) }
+  const rest = list.filter(p => !isMine(p))
+  return { me, mine: list.filter(isMine), others: rest.filter(p => !p.isLeft), left: rest.filter(p => p.isLeft) }
 }
 
 const HOLDS_MIN = 1024
@@ -302,27 +312,35 @@ export type Launch = {
   memory: number | null
   /** When it was announced (ms). */
   at: number
-  /** What its session held then: what it takes since counts as the launch showing. */
-  held: number
+  /** What its session held then: what it takes since counts as the launch showing. Null when it was not known. */
+  held: number | null
 }
 
 /** How long a launch is counted when it does not show. */
 export const LAUNCH_MS = 5 * 60_000
 
-/** The launches still to come, and the memory they have yet to take. A session's launches show together, in what it took since the first. */
-export const launchesToCome = (launches: readonly Launch[], shares: Shares, now: number): { list: Launch[]; memory: number } => {
+/**
+ * The launches still to come, and the memory they have yet to take; `shown`
+ * are those whose memory is all in the figures. A session's launches show
+ * together, in what it took since the first.
+ */
+export const launchesToCome = (launches: readonly Launch[], shares: Shares, now: number): { list: Launch[]; memory: number; shown: Launch[] } => {
   const totals = totalsOf(shares.others).set(shares.me, sum(shares.mine))
   const live = launches.filter(l => now - l.at < LAUNCH_MS)
+  const shown: Launch[] = []
   let memory = 0
   const list = [...new Set(live.map(l => l.session))].flatMap(session => {
     const given = live.filter(l => l.session === session)
     const expected = given.reduce((total, l) => total + (l.memory ?? 0), 0)
-    const shown = Math.max(0, (totals.get(session) ?? 0) - Math.min(...given.map(l => l.held)))
-    const rest = Math.max(0, expected - shown)
+    const held = given.map(l => l.held).filter(h => h !== null)
+    const taken = held.length < given.length ? 0 : Math.max(0, (totals.get(session) ?? 0) - Math.min(...held))
+    const rest = Math.max(0, expected - taken)
     memory += rest
-    return expected > 0 && rest === 0 ? [] : given
+    if (expected === 0 || rest > 0) return given
+    shown.push(...given)
+    return []
   })
-  return { list: list.sort((a, b) => a.at - b.at), memory }
+  return { list: list.sort((a, b) => a.at - b.at), memory, shown }
 }
 
 // ---- The tool ----
@@ -406,13 +424,13 @@ export const answerText = (a: {
   launches: { list: Launch[]; memory: number }
   limits: Limits
   isShort: boolean
-  /** The session outlives its turn: it can be told later. */
+  /** The caller outlives its turn: it can be told later. A subagent does not. */
   canBeTold: boolean
   now: number
 }): string => {
   const { memory, shares, launch, launches, limits, now } = a
   const parts = [memoryText(memory)]
-  if (a.isShort) parts.push(`Memory is low. Start nothing heavy now${launch && a.canBeTold ? ': you will be told when there is room again' : ''}.`)
+  if (a.isShort) parts.push(`Memory is low. Start nothing heavy now${launch === null ? '' : a.canBeTold ? ': you will be told when there is room again' : ': if the work cannot go on without it, end it there and report what was put off'}.`)
   if (shares === null) parts.push('The programs could not be listed.')
   else {
     parts.push(shares.mine.length > 0 ? `This session's programs, ${sizeText(sum(shares.mine))}:\n${programsText(shares.mine, now)}` : 'This session has no program running.')
@@ -471,9 +489,9 @@ export const waitText = (memory: ResourceGuardMemory): string =>
     `If the work cannot go on without it, announce it with ${TOOL_FULL_NAME} and end your turn: you will be told then.`,
   ].join('\n\n')
 
-/** To a subagent, which shares its session's programs with other agents. */
-export const agentText = (memory: ResourceGuardMemory, shares: Shares, isHolding: boolean, now: number): string =>
-  isHolding
+/** To a subagent, which shares its session's programs with other agents. `shares` is null when the programs could not be listed. */
+export const agentText = (memory: ResourceGuardMemory, shares: Shares | null, now: number): string =>
+  shares !== null && holdsMuch(shares)
     ? [
         FROM,
         `The machine is running out of memory: ${sizeText(memory.available)} left of ${sizeText(memory.total)}. The session you work for holds ${sizeText(sum(shares.mine))}:`,
@@ -485,6 +503,9 @@ export const agentText = (memory: ResourceGuardMemory, shares: Shares, isHolding
 /** To those who were told of the shortage, once it is over. */
 export const roomText = (memory: ResourceGuardMemory): string =>
   `From resource-guard, the mod that watches the memory of this machine: there is room again, ${sizeText(memory.available)} of ${sizeText(memory.total)} available. What was put off can start, after a call of ${TOOL_FULL_NAME} to announce it. If nothing was, go on.`
+
+/** To the person, when a session that put a launch off is not woken to start it. */
+export const RESUME_STATUS = 'Memory is back: this session put a launch off, send it a message to go on'
 
 /** To the person, under the prompt. `held` is what the session holds when it is one of those that hold the most. */
 export const statusText = (memory: ResourceGuardMemory, held: readonly ResourceGuardProgram[] | null): string =>
