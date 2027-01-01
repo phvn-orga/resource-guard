@@ -84,7 +84,8 @@ $lines = foreach ($p in Get-CimInstance Win32_Process) {
   $id = $p.ProcessId
   $variables = [ProgramEnvironment]::SessionVariables($id)
   if ($null -ne $variables -and $id -ne $PID) { $isAnyRead = $true }
-  foreach ($variable in $variables) { "$id/environ:$variable" }
+  # A value with a line break would add lines of its own.
+  foreach ($variable in $variables) { if ($variable -match '^\w+=[\w-]*\z') { "$id/environ:$variable" } }
   # Bytes, whatever its name says.
   "m $id $([math]::Floor($p.PrivatePageCount / 1KB)) 0 0"
   $age = if ($p.CreationDate) { [math]::Max(0, [math]::Floor(($now - $p.CreationDate).TotalSeconds)) } else { 0 }

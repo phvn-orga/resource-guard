@@ -192,7 +192,7 @@ describe('an announced launch', () => {
 
 describe('what the agent says it starts', () => {
   test('is read with its size', () => {
-    expect(askFrom({ what: ' a  build\n', memoryGib: 1.5 })).toEqual({ what: 'a build', memory: 1536 })
+    expect(askFrom({ what: ' a  "build"\n', memoryGib: 1.5 })).toEqual({ what: 'a build', memory: 1536 })
     expect(askFrom({})).toEqual({ what: null, memory: null })
   })
 

@@ -30,6 +30,7 @@ const WITH_CHILD = `require('node:child_process').spawn(process.execPath, ['-e',
 
 const program = detach(WITH_CHILD, { ...ofSession, CLAUDE_CODE_CHILD_SESSION: '1' })
 const server = detach(HOLD, ofSession)
+const forger = detach(HOLD, { ...ofSession, CLAUDE_PID: `${process.pid}\n${server}/environ:CLAUDE_CODE_CHILD_SESSION=1`, CLAUDE_CODE_CHILD_SESSION: '1' })
 try {
   await new Promise(resolve => setTimeout(resolve, 2_000))
   const at = Date.now()
@@ -44,7 +45,7 @@ try {
   assert.deepEqual(
     mine.map(p => [p.pid, p.name, p.isLeft]),
     [[program, 'node', false]],
-    'the detached program is listed under its session, and the server of the session is not',
+    'the detached program is listed under its session, and neither the server of the session nor what forges lines is',
   )
   // It and its child, the child's 100 MiB included.
   assert.ok(mine[0].memory > 100 && mine[0].memory < 400, `it holds ${mine[0].memory} MiB`)
@@ -67,4 +68,5 @@ try {
   if (isWindows) spawnSync('taskkill', ['/T', '/F', '/PID', String(program)])
   else process.kill(-program)
   process.kill(server)
+  process.kill(forger)
 }

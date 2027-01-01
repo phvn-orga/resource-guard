@@ -368,7 +368,7 @@ export const TOOL = {
 const WHAT_MAX = 120
 
 export const askFrom = (input: Readonly<Record<string, unknown>>): { what: string | null; memory: number | null } | { error: string } => {
-  const what = typeof input.what === 'string' ? input.what.replace(/\s+/g, ' ').trim().slice(0, WHAT_MAX) : ''
+  const what = typeof input.what === 'string' ? input.what.replace(/[\s"]+/g, ' ').trim().slice(0, WHAT_MAX) : ''
   if (input.memoryGib === undefined || input.memoryGib === null) return { what: what || null, memory: null }
   const memory = Number(input.memoryGib)
   if (!(memory > 0)) return { error: 'memoryGib must be a number above 0, in GiB.' }
