@@ -1,7 +1,7 @@
 {
   "name": "resource-guard",
   "version": "0.1.0",
-  "description": "Tells each session what the machine can take before it starts something heavy, and alerts those that fill its memory.",
+  "description": "Tells each session what the machine can take before it starts something heavy, and alerts those that fill its memory or saturate its processor.",
   "license": "MIT",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -11,10 +11,16 @@
       "description": "Share of the machine's memory, in percent, under which the sessions are alerted. They are told there is room again at one and a half times that share.",
       "default": 10
     },
+    "saturatedPercent": {
+      "type": "number",
+      "title": "Saturated processor",
+      "description": "Share of the cores, in percent, on which programs wait their turn, averaged over a minute, from which the sessions are alerted. At 50, half as many programs again want to run as there are cores. There is room again at half that share.",
+      "default": 50
+    },
     "display": {
       "type": "boolean",
-      "title": "Show low memory",
-      "description": "Shows a line under the prompt while memory is low.",
+      "title": "Show shortages",
+      "description": "Shows a line under the prompt while memory is low or the processor saturated.",
       "default": true
     }
   }

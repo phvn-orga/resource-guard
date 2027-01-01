@@ -32,7 +32,7 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: 'mcp__resource-guard__check_machine' }, ($, e) => onTool($, e, e.agentId)).catch(($, e, next) => ({
-    deny: `resource-guard failed (${next.error?.message ?? 'unknown'}): check the memory another way.`,
+    deny: `resource-guard failed (${next.error?.message ?? 'unknown'}): check the memory and the processor another way.`,
   }))
 
   on('tool.call', async ($, e, next) => {

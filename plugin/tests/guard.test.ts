@@ -7,12 +7,18 @@ const OTHER = 20
 /** Of 30 GiB: low is under 3, and there is room again from 4.5. */
 const LOW = 2_000
 const ROOM = 9_000
+const CORES = 20
+/** Twice as many programs as there are cores want one. */
+const SATURATED = 40
 
-type Program = { pid: number; session: number; memory: number; name?: string }
+/** `cores` are those it keeps busy. */
+type Program = { pid: number; session: number; memory: number; cores?: number; name?: string }
 type World = {
   platform?: string
   /** MiB. */
   available?: number
+  /** How many programs want one of the 20 cores. */
+  wanted?: number
   programs?: Program[]
   /** The main conversation's prompt cache; absent before its first response. */
   isWarm?: boolean
@@ -32,12 +38,27 @@ type World = {
 // Stands for the engine and the machine beneath the mod. Nothing is taken from
 // the real memory, and no real program is read.
 const machine = (on: any, world: World = {}) => {
-  const w = { platform: 'linux', available: 12_000, programs: [] as Program[], isWarm: true, status: 'idle', ...world }
+  const w = { platform: 'linux', available: 12_000, wanted: 4, programs: [] as Program[], isWarm: true, status: 'idle', ...world }
   const store = new Map<string, { value: any; version: number }>(Object.entries(world.store ?? {}).map(([key, value]) => [key, { value, version: 1 }]))
   const state: Record<string, any> = {}
   let version = 1
   const seen = { prompts: [] as string[], rows: [] as string[], status: [] as unknown[], ran: [] as (readonly string[])[], registered: [] as string[] }
   const clock = mock.clock(on, { now: NOW })
+  // What the system has counted since the start, at the rate of each moment.
+  const counted = { at: NOW, busy: 0, waited: 0 }
+  const count = async () => {
+    const now = await clock.now()
+    const seconds = (now - counted.at) / 1000
+    counted.busy += Math.min(w.wanted, CORES) * 100 * seconds
+    counted.waited += Math.min(1, Math.max(0, w.wanted - CORES) / CORES) * 1e6 * seconds
+    counted.at = now
+    return { ...counted, total: ((now - NOW) / 1000) * 100 * CORES }
+  }
+  const stat = async () => {
+    const { busy, total } = await count()
+    const cores = Array.from({ length: CORES }, (_, i) => `cpu${i} 0`)
+    return [`cpu  ${busy} 0 0 ${total - busy} 0 0 0 0 0 0`, ...cores, `procs_running ${w.wanted}`].join('\n')
+  }
   const meminfo = () => `MemTotal: ${30_720 * 1024} kB\nMemAvailable: ${w.available * 1024} kB\n`
   const listed = () =>
     [
@@ -50,6 +71,10 @@ const machine = (on: any, world: World = {}) => {
         `m ${p.pid} ${p.memory * 1024} 0 0`,
         `p ${p.pid} 1 600 ${p.name ?? 'tool'}`,
       ]),
+      `s 0 ${CORES}`,
+      ...w.programs.map(p => `c ${p.pid} 1 1 0`),
+      `s ${100 * CORES} ${CORES}`,
+      ...w.programs.map(p => `c ${p.pid} 1 1 ${100 * (p.cores ?? 0)}`),
     ].join('\n')
   on('tool.register', (_: any, e: any) => (seen.registered.push(e.name), { value: { tool: `mcp__resource-guard__${e.name}` } }))
   on('session.id', () => ({ value: 'c10' }))
@@ -57,12 +82,17 @@ const machine = (on: any, world: World = {}) => {
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1 }, rateLimits: [], ...(w.isWarm === undefined ? {} : { promptCache: { isWarm: w.isWarm, ttl: '1h' } }) } }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: String(ME) } }))
   // The engine completes the path with a drive where the tests run on Windows.
-  on('fs.read', (_: any, e: any) => ({ value: e.path.endsWith('meminfo') ? meminfo() : 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0' }))
+  on('fs.read', async (_: any, e: any) => {
+    if (e.path.endsWith('meminfo')) return { value: meminfo() }
+    if (e.path.endsWith('stat')) return { value: await stat() }
+    const total = e.path.endsWith('cpu') ? Math.round((await count()).waited) : 0
+    return { value: `some avg10=0.00 avg60=0.00 avg300=0.00 total=${total}` }
+  })
   on('process.run', async (_: any, e: any) => {
     seen.ran.push(e.argv)
     if (w.delay) await clock.sleep(w.delay)
     const isList = e.argv.at(-1).endsWith('programs.sh') || e.argv.includes('-Programs')
-    const stdout = (w.platform === 'windows' ? meminfo() : '') + (isList ? listed() : '')
+    const stdout = (w.platform === 'windows' ? `${meminfo()}${await stat()}\n` : '') + (isList ? listed() : '')
     return { value: { exitCode: isList && w.isListBroken ? 1 : 0, stdout, stderr: '' } }
   })
   on('store.get', (_: any, e: any) => {
@@ -117,10 +147,11 @@ const ask = async ($: any, clock: any, input: object = {}, agentId?: string) => 
   return call
 }
 const HOLDS = 'This session is one of those that hold the most'
-const WAIT = 'This session holds little of it'
+const WAIT = 'This session takes little of it'
 const AGAIN = 'there is room again,'
 const mine = (memory: number, pid = 11): Program => ({ pid, session: ME, memory, name: 'java -jar game.jar' })
 const others = (memory: number, pid = 21): Program => ({ pid, session: OTHER, memory })
+const spinning = (cores: number, session = ME): Program => ({ pid: session + 2, session, memory: 20, cores, name: 'node spin.js' })
 
 describe('the tool', () => {
   test('answers with the memory, this session\'s programs and the others\'', async ($, on) => {
@@ -129,22 +160,23 @@ describe('the tool', () => {
     const r: any = await ask($, clock)
     expect(r.result).toContain('Available: 11.7 GiB of 30.0 GiB.')
     expect(r.result).toContain('- java game.jar: 2.0 GiB, process 11, started 10 min ago')
-    expect(r.result).toContain('Another session holds 3.0 GiB: tool 3.0 GiB.')
+    expect(r.result).toContain('Another session takes 3.0 GiB: tool 3.0 GiB.')
   })
 
   test('two sessions that announce a launch at the same moment each see the other', async ($, on) => {
     const { clock, store } = machine(on)
     await start($, clock)
-    const call = $.tool.call({ tool: TOOL, what: 'a game', memoryGib: 4 } as any)
+    const call = $.tool.call({ tool: TOOL, what: 'a game', memoryGib: 4, cores: 4 } as any)
     await clock.settle()
     // The other one reads the store now: ours is there.
     expect([...store.values()].map(v => v.value.what)).toContain('a game')
     // Its own comes while ours still waits.
-    store.set('launch/20//a build', { value: { session: OTHER, what: 'a build', memory: 6144, at: NOW + 300, held: 0 }, version: 1 })
+    store.set('launch/20//a build', { value: { session: OTHER, what: 'a build', memory: 6144, cores: 8, at: NOW + 300, held: { memory: 0, cores: 0 } }, version: 1 })
     await clock.advance(1_000)
     const r: any = await call
-    expect(r.result).toContain('- "a build", 6.0 GiB expected, by another session 1 s ago, after yours')
+    expect(r.result).toContain('- "a build", 6.0 GiB and 8 cores expected, by another session 1 s ago, after yours')
     expect(r.result).toContain('about 1.7 GiB would be left')
+    expect(r.result).toContain('about 4 cores would stay free')
   })
 
   test('the launch of a subagent and that of the main thread are counted apart, one said again once', async ($, on) => {
@@ -158,7 +190,7 @@ describe('the tool', () => {
   })
 
   test('an announcement is taken out of the store once it no longer counts', async ($, on) => {
-    const { clock, store } = machine(on, { store: { 'launch/20//a build': { session: OTHER, what: 'a build', memory: 6144, at: NOW - 300_000, held: 0 } } })
+    const { clock, store } = machine(on, { store: { 'launch/20//a build': { session: OTHER, what: 'a build', memory: 6144, cores: null, at: NOW - 300_000, held: { memory: 0, cores: 0 } } } })
     await start($, clock)
     const r: any = await ask($, clock)
     expect(r.result).not.toContain('a build')
@@ -166,7 +198,7 @@ describe('the tool', () => {
   })
 
   test('a launch that has shown is not counted again once it gives its memory back', async ($, on) => {
-    const shown = { session: OTHER, what: 'a build', memory: 4096, at: NOW, held: 1000 }
+    const shown = { session: OTHER, what: 'a build', memory: 4096, cores: null, at: NOW, held: { memory: 1000, cores: 0 } }
     const { w, clock } = machine(on, { programs: [others(5096)], store: { 'launch/20//a build': shown } })
     await start($, clock)
     await ask($, clock)
@@ -176,7 +208,7 @@ describe('the tool', () => {
   })
 
   test('the launches of a session that ends go with it', async ($, on) => {
-    const other = { session: OTHER, what: 'a build', memory: 6144, at: NOW, held: 0 }
+    const other = { session: OTHER, what: 'a build', memory: 6144, cores: null, at: NOW, held: { memory: 0, cores: 0 } }
     const { clock, store } = machine(on, { store: { 'launch/20//a build': other } })
     await start($, clock)
     await ask($, clock, { what: 'a game', memoryGib: 4 })
@@ -232,7 +264,7 @@ describe('the sessions share their readings', () => {
   })
 
   test('a list too old is not given in place of the one that is slow to come', async ($, on) => {
-    const old = { at: NOW - 3_600_000, list: [{ pid: 11, name: 'java', memory: 9000, startedAt: 0, session: ME, conversation: 'c10', isLeft: false }], nested: {} }
+    const old = { at: NOW - 3_600_000, list: [{ pid: 11, name: 'java', memory: 9000, cores: 0, startedAt: 0, session: ME, conversation: 'c10', isLeft: false }], nested: {} }
     const { clock } = machine(on, { store: { programs: { at: NOW - 3_600_000, value: old, takenUntil: NOW + 15_000 } } })
     await start($, clock)
     const call = $.tool.call({ tool: TOOL } as any)
@@ -240,7 +272,7 @@ describe('the sessions share their readings', () => {
     expect(((await call) as any).result).toContain('The programs could not be listed.')
   })
 
-  test('with room, only the memory is read', async ($, on) => {
+  test('with room, no program is started', async ($, on) => {
     const { clock, seen } = machine(on)
     await start($, clock)
     await clock.advance(60_000)
@@ -298,6 +330,23 @@ describe('when memory runs low', () => {
     w.programs = [mine(5000)]
     await clock.advance(20_000)
     expect(seen.prompts.map(p => p.includes(HOLDS))).toEqual([false, true])
+  })
+
+  test('one that learnt it from the tool hears only of its programs, and that there is room', async ($, on) => {
+    const { w, clock, seen } = machine(on, { programs: [mine(300)] })
+    await start($, clock)
+    await begin($)
+    await clock.advance(6_000)
+    w.available = LOW
+    expect(((await ask($, clock)) as any).result).toContain('Memory is low')
+    await clock.advance(20_000)
+    expect(seen.prompts).toEqual([])
+    w.programs = [mine(5000)]
+    await clock.advance(20_000)
+    expect(seen.prompts).toHaveLength(1)
+    w.available = ROOM
+    await clock.advance(40_000)
+    expect(seen.prompts.map(p => p.includes(HOLDS))).toEqual([true, false])
   })
 
   test('an alert that did not enter is sent again once a turn runs, not before', async ($, on) => {
@@ -368,6 +417,123 @@ describe('when memory runs low', () => {
     const { clock, seen } = machine(on, { available: LOW })
     await start($, clock)
     expect(seen.status).toEqual([])
+  })
+})
+
+describe('when the processor is saturated', () => {
+  const MINUTE = 60_000
+
+  test('the session that uses it the most is told within a minute, even idle, once', async ($, on) => {
+    const { w, clock, seen, state } = machine(on, { programs: [spinning(7), mine(5000)] })
+    await start($, clock)
+    await clock.advance(10_000)
+    expect(state.cpu).toMatchObject({ cores: CORES, used: 4, waiting: 0 })
+    w.wanted = SATURATED
+    await clock.advance(20_000)
+    expect(seen.prompts).toEqual([])
+    await clock.advance(40_000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain('The processor is saturated')
+    expect(seen.prompts[0]).toContain('7 cores:\n\n- node spin.js: 20 MiB and 7 cores, process 12')
+    expect(seen.status).toEqual(['Processor saturated, this session uses 7 cores (node spin.js, java game.jar)'])
+    await clock.advance(5 * MINUTE)
+    expect(seen.prompts).toHaveLength(1)
+  })
+
+  test('programs that keep every core busy with none waiting alert nobody', async ($, on) => {
+    const { clock, seen, state } = machine(on, { programs: [spinning(20)], wanted: CORES })
+    await start($, clock)
+    await begin($)
+    await clock.advance(5 * MINUTE)
+    expect(state.cpu.used).toBe(CORES)
+    expect(seen).toMatchObject({ prompts: [], status: [], ran: [] })
+  })
+
+  test('a session that uses little is told only at work, then that there is room', async ($, on) => {
+    const { w, clock, seen } = machine(on, { programs: [mine(300), spinning(18, OTHER)], wanted: SATURATED })
+    await start($, clock)
+    await clock.advance(MINUTE)
+    expect(seen.prompts).toEqual([])
+    await begin($)
+    await clock.advance(5_000)
+    expect(seen.prompts[0]).toContain(WAIT)
+    w.wanted = 5
+    await clock.advance(2 * MINUTE)
+    expect(seen.prompts).toHaveLength(2)
+    expect(seen.prompts[1]).toContain('there is room again, 11.7 GiB of memory available and 15 cores of 20 free')
+  })
+
+  test('a launch put off is announced, and the session is woken to start it', async ($, on) => {
+    const { w, clock, seen } = machine(on, { programs: [spinning(18, OTHER)], wanted: SATURATED })
+    await start($, clock)
+    await clock.advance(MINUTE)
+    await begin($)
+    const r: any = await ask($, clock, { what: 'a build', cores: 8 })
+    expect(r.result).toContain('The processor is saturated. Start nothing heavy now: you will be told when there is room again.')
+    expect(r.result).toContain('about 8 cores would be missing')
+    await end($)
+    w.wanted = 5
+    await clock.advance(2 * MINUTE)
+    expect(seen.prompts.at(-1)).toContain(AGAIN)
+  })
+
+  test('on Windows, the programs that wait are counted from PowerShell', async ($, on) => {
+    const { clock, seen } = machine(on, { platform: 'windows', programs: [spinning(7)], wanted: SATURATED })
+    await start($, clock)
+    await clock.advance(MINUTE)
+    expect(seen.prompts[0]).toContain('The processor is saturated')
+  })
+
+  test('a subagent hears of it with the result of its next call', async ($, on) => {
+    const { clock } = machine(on, { programs: [spinning(7)], wanted: SATURATED })
+    await start($, clock)
+    await clock.advance(MINUTE)
+    const r: any = await bash($, 'a1')
+    expect(r.context[0]).toContain('The processor is saturated')
+    expect(r.context[0]).toContain('- node spin.js: 20 MiB and 7 cores')
+  })
+})
+
+describe('when memory and the processor are short together', () => {
+  const both = { available: LOW, wanted: SATURATED }
+
+  test('a session told to start nothing heavy is told once, and hears that there is room once both have some', async ($, on) => {
+    const { w, clock, seen } = machine(on, { ...both, programs: [others(9000), spinning(18, OTHER)] })
+    await start($, clock)
+    await begin($)
+    await clock.advance(70_000)
+    expect(seen.prompts).toHaveLength(1)
+    w.available = ROOM
+    await clock.advance(60_000)
+    expect(seen.prompts).toHaveLength(1)
+    w.wanted = 5
+    await clock.advance(120_000)
+    expect(seen.prompts).toHaveLength(2)
+    expect(seen.prompts[1]).toContain(AGAIN)
+  })
+
+  test('a session that takes the most of each hears of both', async ($, on) => {
+    const { clock, seen } = machine(on, { ...both, programs: [mine(9000), spinning(18)] })
+    await start($, clock)
+    await clock.advance(70_000)
+    expect(seen.prompts.map(p => p.includes('running out of memory'))).toEqual([true, false])
+    expect(seen.prompts[1]).toContain('The processor is saturated')
+  })
+
+  test('a subagent does too, and is told of the room once', async ($, on) => {
+    const { w, clock } = machine(on, { ...both, programs: [mine(9000)] })
+    await start($, clock)
+    await clock.advance(70_000)
+    const first: any = await bash($, 'a1')
+    expect(first.context).toHaveLength(1)
+    expect(first.context[0]).toContain('running out of memory')
+    expect(first.context[0]).toContain('The processor is saturated')
+    w.available = ROOM
+    await clock.advance(60_000)
+    expect(((await bash($, 'a1')) as any).context).toBe(undefined)
+    w.wanted = 5
+    await clock.advance(120_000)
+    expect(((await bash($, 'a1')) as any).context[0]).toContain(AGAIN)
   })
 })
 

@@ -1,9 +1,21 @@
-# The memory and the programs of a Windows machine, for rules.ts to read, in the
-# form the Linux ones have: the memory as /proc/meminfo prints it, then, with
-# -Programs, what programs.sh prints.
+# The memory, the processor and the programs of a Windows machine, for rules.ts to
+# read, in the form the Linux ones have: the memory as /proc/meminfo prints it,
+# the processor as /proc/stat does, then, with -Programs, what programs.sh prints.
+# Times are in milliseconds.
 param([switch]$Programs)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+
+$cores = [Environment]::ProcessorCount
+# The time every core has had, from a start that does not matter: only differences are used.
+function Get-CoresTime { [long]([DateTime]::UtcNow.Ticks / 1e4) * $cores }
+
+# How many threads wait for a core. First, before the readings below add their own.
+"procs_waiting $((Get-CimInstance Win32_PerfRawData_PerfOS_System).ProcessorQueueLength)"
+# The process that stands for the cores at rest.
+$idle = [long]((Get-CimInstance Win32_Process -Filter 'ProcessId=0').KernelModeTime / 1e4)
+"cpu $((Get-CoresTime) - $idle) 0 0 $idle"
+for ($i = 0; $i -lt $cores; $i++) { "cpu$i" }
 
 $os = Get-CimInstance Win32_OperatingSystem
 "MemTotal: $($os.TotalVisibleMemorySize) kB"
@@ -13,6 +25,18 @@ $os = Get-CimInstance Win32_OperatingSystem
 # What programs can still reserve: past it, Windows refuses memory even when some is free.
 "CommitFree: $($os.FreeVirtualMemory) kB"
 if (-not $Programs) { exit 0 }
+
+# `s <time of every core> <cores>`, then `c <pid> <parent> <start> <time>`.
+function Get-Sample {
+  $processes = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate, KernelModeTime, UserModeTime
+  "s $(Get-CoresTime) $cores"
+  foreach ($p in $processes) {
+    $start = if ($p.CreationDate) { [long]($p.CreationDate.Ticks / 1e4) } else { 0 }
+    "c $($p.ProcessId) $($p.ParentProcessId) $start $([long](($p.KernelModeTime + $p.UserModeTime) / 1e4))"
+  }
+}
+Get-Sample
+$sampled = [Diagnostics.Stopwatch]::StartNew()
 
 # Windows has no command that gives the environment of a running program: it is
 # read where the system keeps it, in the program's own memory. The three
@@ -95,3 +119,5 @@ $lines = foreach ($p in Get-CimInstance Win32_Process) {
 # A security tool may forbid it: no list, rather than one that says the sessions run nothing.
 if (-not $isAnyRead) { throw 'No program could be read.' }
 $lines
+Start-Sleep -Milliseconds ([math]::Max(0, 1000 - $sampled.ElapsedMilliseconds))
+Get-Sample

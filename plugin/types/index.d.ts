@@ -14,6 +14,22 @@ export type ResourceGuardMemory = {
   pressure: number | null
 }
 
+/** What the machine's processor stands at. */
+export type ResourceGuardCpu = {
+  /** When it was read (ms). */
+  at: number
+  cores: number
+  /** How many cores were busy since the reading before, a few seconds earlier. */
+  used: number
+  /**
+   * The share of the cores on which a program waited for its turn, in percent,
+   * averaged over the last minute. Every core may be busy with none waiting:
+   * from 0, where the programs that run just fit, to 100, where twice as many
+   * as there are cores want to.
+   */
+  waiting: number
+}
+
 /** A program a session started, with everything it started in turn. */
 export type ResourceGuardProgram = {
   pid: number
@@ -21,14 +37,16 @@ export type ResourceGuardProgram = {
   name: string
   /** What it holds that only its end would free, what was swapped out included. */
   memory: number
+  /** How many cores it kept busy during the second of the reading. */
+  cores: number
   /** When it started (ms). */
   startedAt: number
 }
 
-/** What a session was told of a shortage: what to stop, since it holds much, or to start nothing heavy. */
+/** What a session was told of a shortage: what to stop, since it takes much, or to start nothing heavy. */
 export type ResourceGuardTold = 'holds' | 'wait'
 
-/** A shortage of memory, from its start until there is room again. */
+/** A shortage of one resource, from its start until there is room again. */
 export type ResourceGuardShortage = {
   /** When this session saw it start (ms). */
   since: number
@@ -39,15 +57,19 @@ export type ResourceGuardShortage = {
   roomSince: number | null
 }
 
+/** The shortages under way; null for what there is room of. The processor is short when it is saturated: programs wait for a core. */
+export type ResourceGuardShortages = { memory: ResourceGuardShortage | null; cpu: ResourceGuardShortage | null }
+
 declare module 'claude-code' {
   interface PluginState {
     'resource-guard': {
       /** The last reading; null before the first. */
       memory: ResourceGuardMemory | null
-      /** This session's programs when they were last listed, the largest first: when the agent asked, and while memory is low. */
+      /** The last reading; null before the second, since it takes two. */
+      cpu: ResourceGuardCpu | null
+      /** This session's programs when they were last listed, the largest first: when the agent asked, and during a shortage. */
       programs: ResourceGuardProgram[]
-      /** The shortage under way; null while there is room. */
-      shortage: Shaped<ResourceGuardShortage | null>
+      shortages: Shaped<ResourceGuardShortages>
     }
   }
 }
