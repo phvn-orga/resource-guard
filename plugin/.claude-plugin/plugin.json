@@ -1,0 +1,21 @@
+{
+  "name": "resource-guard",
+  "version": "0.1.0",
+  "description": "Tells each session what the machine can take before it starts something heavy, and alerts those that fill its memory.",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "lowPercent": {
+      "type": "number",
+      "title": "Low memory",
+      "description": "Share of the machine's memory, in percent, under which the sessions are alerted. They are told there is room again at one and a half times that share.",
+      "default": 10
+    },
+    "display": {
+      "type": "boolean",
+      "title": "Show low memory",
+      "description": "Shows a line under the prompt while memory is low.",
+      "default": true
+    }
+  }
+}

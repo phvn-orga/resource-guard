@@ -1,0 +1,11 @@
+{
+  "name": "resource-guard",
+  "owner": { "name": "phvn-orga" },
+  "plugins": [
+    {
+      "name": "resource-guard",
+      "source": "./plugin",
+      "description": "Tells each session what the machine can take before it starts something heavy, and alerts those that fill its memory."
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+# The memory and the programs of a Windows machine, for rules.ts to read, in the
+# form the Linux ones have: the memory as /proc/meminfo prints it, then, with
+# -Programs, what programs.sh prints.
+param([switch]$Programs)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+
+$os = Get-CimInstance Win32_OperatingSystem
+"MemTotal: $($os.TotalVisibleMemorySize) kB"
+"MemAvailable: $($os.FreePhysicalMemory) kB"
+"SwapTotal: $($os.SizeStoredInPagingFiles) kB"
+"SwapFree: $($os.FreeSpaceInPagingFiles) kB"
+# What programs can still reserve: past it, Windows refuses memory even when some is free.
+"CommitFree: $($os.FreeVirtualMemory) kB"
+if (-not $Programs) { exit 0 }
+
+# Windows has no command that gives the environment of a running program: it is
+# read where the system keeps it, in the program's own memory. The three
+# variables that tell its session are all that leaves this class. The offsets
+# are those of a 64-bit Windows.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class ProgramEnvironment
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicInformation { public IntPtr Status, Block, Affinity, Priority, Id, Parent; }
+
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr process, int kind, out BasicInformation information, int size, out int read);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr OpenProcess(int access, bool inherit, int id);
+    [DllImport("kernel32.dll")]
+    static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, IntPtr size, out IntPtr read);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    const int QueryInformation = 0x0400, ReadMemory = 0x0010;
+    const int Parameters = 0x20, Variables = 0x80, VariablesSize = 0x3F0;
+    const long LargestBlock = 1 << 20;
+
+    static byte[] Read(IntPtr process, long address, long size)
+    {
+        var buffer = new byte[size];
+        IntPtr read;
+        if (!ReadProcessMemory(process, new IntPtr(address), buffer, new IntPtr(size), out read)) throw new InvalidOperationException();
+        return buffer;
+    }
+
+    static long ReadNumber(IntPtr process, long address) { return BitConverter.ToInt64(Read(process, address, 8), 0); }
+
+    public static string[] SessionVariables(int id)
+    {
+        var found = new List<string>();
+        var process = OpenProcess(QueryInformation | ReadMemory, false, id);
+        // A program of another user, or of the system.
+        if (process == IntPtr.Zero) return found.ToArray();
+        try
+        {
+            BasicInformation information;
+            int read;
+            if (NtQueryInformationProcess(process, 0, out information, Marshal.SizeOf(typeof(BasicInformation)), out read) != 0) return found.ToArray();
+            var parameters = ReadNumber(process, information.Block.ToInt64() + Parameters);
+            var size = ReadNumber(process, parameters + VariablesSize);
+            if (size <= 0 || size > LargestBlock) return found.ToArray();
+            var variables = Encoding.Unicode.GetString(Read(process, ReadNumber(process, parameters + Variables), size));
+            foreach (var variable in variables.Split('\0'))
+                if (variable.StartsWith("CLAUDE_CODE_SESSION_ID=") || variable.StartsWith("CLAUDE_CODE_CHILD_SESSION=") || variable.StartsWith("CLAUDE_PID="))
+                    found.Add(variable);
+        }
+        // It ended while being read.
+        catch (InvalidOperationException) { }
+        finally { CloseHandle(process); }
+        return found.ToArray();
+    }
+}
+'@
+
+$now = Get-Date
+$lines = foreach ($p in Get-CimInstance Win32_Process) {
+  $id = $p.ProcessId
+  foreach ($variable in [ProgramEnvironment]::SessionVariables($id)) { "$id/environ:$variable" }
+  # Bytes, whatever its name says.
+  "m $id $([math]::Floor($p.PrivatePageCount / 1KB)) 0 0"
+  $age = if ($p.CreationDate) { [math]::Max(0, [math]::Floor(($now - $p.CreationDate).TotalSeconds)) } else { 0 }
+  $command = if ($p.CommandLine) { $p.CommandLine -replace '\s+', ' ' } else { $p.Name }
+  "p $id $($p.ParentProcessId) $age $command"
+}
+$lines
