@@ -214,9 +214,16 @@ describe('the answer of the tool', () => {
     expect(answer({ launch: mine })).toContain('Once yours has started, about 4.0 GiB would be left.')
     const first: Launch = { session: 2, what: 'a build', memory: 3072, at: NOW - 1000, held: 0 }
     const text = answer({ launch: mine, launches: { list: [first], memory: 3072 } })
-    expect(text).toContain('- "a build", 3.0 GiB expected, announced 1 s ago, before yours')
+    expect(text).toContain('- "a build", 3.0 GiB expected, by another session 1 s ago, before yours')
     expect(text).toContain('Once yours and all of it has started, about 1.0 GiB would be left, and under 3.0 GiB the machine is short of memory.')
     expect(answer({ launch: { ...mine, memory: 20 * GIB } })).toContain('12.0 GiB would be missing')
+  })
+
+  test('lists the largest launches announced, and sums up the rest', () => {
+    const list = [1, 2, 3, 4, 5, 6, 7].map((n): Launch => ({ session: n === 7 ? 1 : 2, what: `step ${n}`, memory: n * 100, at: NOW - 1000, held: 0 }))
+    const text = answer({ launches: { list, memory: 2800 } })
+    expect(text).toContain('- "step 7", 700 MiB expected, by this session 1 s ago\n- "step 6", 600 MiB expected, by another session 1 s ago')
+    expect(text).toContain('- 2 smaller: 300 MiB expected')
   })
 
   test('says so when the programs could not be listed', () => {

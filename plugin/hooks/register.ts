@@ -4,7 +4,7 @@
 
 import type { Register } from 'claude-code'
 
-import { besideResult, onTool, readOptions, start, turnRuns } from './guard'
+import { besideResult, forgetLaunches, onTool, readOptions, start, turnRuns } from './guard'
 import { TOOL_FULL_NAME } from './rules'
 
 export const register: Register = (on, options) => {
@@ -14,6 +14,11 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     await start($, e.isInteractive)
     return r
+  })
+
+  on('session.end', async ($, e, next) => {
+    await forgetLaunches($).catch(() => undefined)
+    return next(e)
   })
 
   on('turn.start', ($, e, next) => {

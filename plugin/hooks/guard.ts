@@ -183,6 +183,11 @@ async function readLaunches($: $, now: number): Promise<Map<string, Launch>> {
   return launches
 }
 
+/** `session.end`: what the session announced will not start any more, or already shows. */
+export async function forgetLaunches($: $) {
+  for (const key of await $.store.keys()) if (key.startsWith(`${LAUNCH}${session}/`)) await $.store.delete(key)
+}
+
 /** The agent's call, a subagent's included. */
 export async function onTool($: $, input: Readonly<Record<string, unknown>>, agentId: string | undefined) {
   const ask = askFrom(input)

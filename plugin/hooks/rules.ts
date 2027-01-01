@@ -389,6 +389,8 @@ const heldText = (who: string, programs: readonly OwnedProgram[]) =>
     .map(p => `${p.name} ${sizeText(p.memory)}`)
     .join(', ')}${programs.length > NAMED_ELSEWHERE ? `, and ${programs.length - NAMED_ELSEWHERE} smaller` : ''}.`
 
+const LAUNCHES_LISTED = 5
+
 const memoryText = (m: ResourceGuardMemory) =>
   [
     `Available: ${sizeText(m.available)} of ${sizeText(m.total)}.`,
@@ -418,15 +420,21 @@ export const answerText = (a: {
     parts.push(shares.others.length > 0 ? heldText(sessions === 1 ? 'Another session holds' : `${sessions} other sessions hold`, shares.others) : 'The other sessions have no program running.')
     if (shares.left.length > 0) parts.push(heldText('Programs left running by sessions that have ended hold', shares.left))
   }
-  if (launches.list.length > 0)
+  if (launches.list.length > 0) {
+    const size = (l: Launch) => l.memory ?? 0
+    const largest = launches.list.toSorted((a, b) => size(b) - size(a))
+    const rest = largest.slice(LAUNCHES_LISTED)
     parts.push(
-      `About to start elsewhere, and not fully counted above yet:\n${launches.list
-        .map(l => {
+      [
+        'Announced, and not fully counted above yet:',
+        ...largest.slice(0, LAUNCHES_LISTED).map(l => {
           const order = launch === null ? '' : l.at <= launch.at ? ', before yours' : ', after yours'
-          return `- "${l.what}", ${l.memory === null ? 'size not given' : `${sizeText(l.memory)} expected`}, announced ${ageText(now - l.at)} ago${order}`
-        })
-        .join('\n')}`,
+          return `- "${l.what}", ${l.memory === null ? 'size not given' : `${sizeText(l.memory)} expected`}, by ${l.session === shares?.me ? 'this' : 'another'} session ${ageText(now - l.at)} ago${order}`
+        }),
+        ...(rest.length > 0 ? [`- ${rest.length} smaller: ${sizeText(rest.reduce((total, l) => total + size(l), 0))} expected`] : []),
+      ].join('\n'),
     )
+  }
   const left = memory.available - launches.memory - (launch?.memory ?? 0)
   if (launches.memory > 0 || launch?.memory) {
     const size = left > 0 ? `about ${sizeText(left)} would be left` : `${sizeText(-left)} would be missing`

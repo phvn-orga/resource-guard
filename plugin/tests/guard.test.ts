@@ -85,6 +85,7 @@ const machine = (on: any, world: World = {}) => {
   on('session.append', (_: any, e: any, next: any) => (seen.rows.push(e.message.content[0].text), next(e)))
   on('ui.status', (_: any, e: any) => (seen.status.push(e.text), { value: undefined }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('session.end', () => ({ sessionId: 'c10' }))
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('tool.call', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false } }))
@@ -132,7 +133,7 @@ describe('the tool', () => {
     store.set('launch/20//a build', { value: { session: OTHER, what: 'a build', memory: 6144, at: NOW + 300, held: 0 }, version: 1 })
     await clock.advance(1_000)
     const r: any = await call
-    expect(r.result).toContain('- "a build", 6.0 GiB expected, announced 1 s ago, after yours')
+    expect(r.result).toContain('- "a build", 6.0 GiB expected, by another session 1 s ago, after yours')
     expect(r.result).toContain('about 1.7 GiB would be left')
   })
 
@@ -152,6 +153,15 @@ describe('the tool', () => {
     const r: any = await ask($, clock)
     expect(r.result).not.toContain('a build')
     expect(store.has('launch/20//a build')).toBe(false)
+  })
+
+  test('the launches of a session that ends go with it', async ($, on) => {
+    const other = { session: OTHER, what: 'a build', memory: 6144, at: NOW, held: 0 }
+    const { clock, store } = machine(on, { store: { 'launch/20//a build': other } })
+    await start($, clock)
+    await ask($, clock, { what: 'a game', memoryGib: 4 })
+    await $.session.end({ reason: 'prompt_input_exit' } as any)
+    expect([...store.keys()].filter(key => key.startsWith('launch/'))).toEqual(['launch/20//a build'])
   })
 
   test('still answers with the memory when the programs cannot be listed', async ($, on) => {
